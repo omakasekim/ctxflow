@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+Changed
+
+- The CLI's HTTPS client (every cloud provider call) offers the hybrid post-quantum key exchange X25519MLKEM768 (X25519 with ML-KEM-768, FIPS 203) first, then X25519, P-256 and P-384 for servers without it. Before, it used rustls with *ring*, which offers classical groups only, so recorded traffic could be decrypted by a future quantum computer. rustls now runs on aws-lc-rs; certificate checking against the Mozilla roots is unchanged. The release binary grows by about 0.6 MB.
+
 ## [0.4.1] - 2026-11-21
 
 Fixed

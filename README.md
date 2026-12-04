@@ -194,6 +194,7 @@ Settings are under `[council]` and `[advisor]` in `.ctxflow/config.toml`, or Spe
 
 - Prompts bound for a cloud model have API keys, tokens, private keys, passwords in URLs, email addresses, card numbers, Korean resident numbers, SSNs and phone numbers removed. This is rule-based and will not catch every format.
 - A local seat never falls back to a cloud model.
+- The CLI's HTTPS connections offer the hybrid post-quantum key exchange X25519MLKEM768 (X25519 with ML-KEM-768, FIPS 203) first. With a provider that supports it (most large ones do), prompts and keys recorded in transit today cannot be decrypted later by a quantum computer; a provider that does not gets its best classical group. Certificates are checked against the Mozilla roots as before.
 - A project's `.ctxflow/config.toml` may come from a stranger. Until you run `ctxflow trust`, settings that could run a program, send a key or a prompt somewhere else, read files outside the project, or raise spending limits are ignored, and the mod's hooks stay silent. Trust covers the exact file, so any later edit needs `ctxflow trust` again. `ctxflow init` trusts the file it writes.
 - Files that ctxflow reads or writes must be plain paths inside the project. It does not follow symbolic links, and it writes new files instead of opening existing ones.
 - Git runs with fsmonitor, external diff tools and textconv filters turned off, and Claude Code runs with your user settings only, so a repository cannot run its own programs through either.
