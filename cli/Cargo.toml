@@ -9,4 +9,8 @@ license = "MIT"
 ctxflow-kernel = { path = "../kernel" }
 getrandom = "0.4"
 toml = { version = "1", default-features = false, features = ["parse", "std", "serde", "preserve_order"] }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
