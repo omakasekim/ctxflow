@@ -48,18 +48,35 @@ fn execute(eng: &Engine, call: &V) -> V {
     let id = call.get("id").s();
     let (system, prompt) = (call.get("system").s(), call.get("prompt").s());
     let max = call.get("max_tokens").n(500.0) as u64;
+    let est_in = (estimate(system) + estimate(prompt)) as u64;
+    // A reply that cannot be used still costs its tokens.
+    let (mut input, mut output) = (0u64, 0u64);
     let chain = std::iter::once(call.get("model").s().to_string()).chain(call.get("fallbacks").arr().iter().map(|f| f.s().to_string()));
     for spec in chain {
-        if let (Some(reason), _) = ledger::check(&eng.cfg, &spec, estimate(prompt) as u64, max) {
+        if let (Some(reason), _) = ledger::check(&eng.cfg, &spec, est_in, max) {
             errors.push(format!("{spec}: {reason}"));
             continue;
         }
         match backends::call(&spec, system, prompt, &eng.cfg, Some(max)) {
             Ok(r) => {
-                let input = if r.estimated && r.input_tokens == 0 { estimate(prompt) as u64 } else { r.input_tokens };
-                let output = if r.estimated && r.output_tokens == 0 { estimate(&r.text) as u64 } else { r.output_tokens };
-                ledger::record(&spec, input, output, &format!("council/{}", call.get("kind").s()), r.estimated, &eng.p.root.display().to_string(), r.cost_usd);
-                return obj(vec![("id", st(id)), ("text", st(&r.text)), ("model", st(&spec)), ("in", V::Num(input as f64)), ("out", V::Num(output as f64)), ("redacted", V::Num(r.redacted as f64))]);
+                input = input.saturating_add(r.input_tokens);
+                output = output.saturating_add(r.output_tokens);
+                ledger::record(&spec, r.input_tokens, r.output_tokens, &format!("council/{}", call.get("kind").s()), r.estimated, &eng.p.root.display().to_string(), r.cost_usd);
+                if r.is_empty() {
+                    log(&format!("{spec} failed: empty reply"));
+                    errors.push(format!("{spec}: empty reply"));
+                    continue;
+                }
+                return obj(vec![
+                    ("id", st(id)),
+                    ("text", st(&r.text)),
+                    // The model that answered. `ollama:auto` names whichever is installed, and that may be another seat's.
+                    ("model", st(&r.model)),
+                    ("in", V::Num(input as f64)),
+                    ("out", V::Num(output as f64)),
+                    ("redacted", V::Num(r.redacted as f64)),
+                    ("truncated", V::Bool(r.truncated)),
+                ]);
             }
             Err(e) => {
                 log(&format!("{spec} failed: {}", e.msg));
@@ -68,7 +85,14 @@ fn execute(eng: &Engine, call: &V) -> V {
         }
     }
     let joined = if errors.is_empty() { "no model".to_string() } else { errors.join("; ") };
-    obj(vec![("id", st(id)), ("error", st(&joined))])
+    obj(vec![("id", st(id)), ("error", st(&joined)), ("in", V::Num(input as f64)), ("out", V::Num(output as f64))])
+}
+
+/// The fallbacks a model may use. A local one never hands its prompt to a cloud model.
+fn fallbacks_for(model: &str, all: &[String], cfg: &V) -> V {
+    let local = |spec: &str| backends::parse_spec(spec).is_ok_and(|(b, _)| backends::is_local(&b, cfg));
+    let kept: Vec<String> = all.iter().filter(|f| !local(model) || local(f)).cloned().collect();
+    str_arr(&kept)
 }
 
 pub fn run(eng: &Engine, question: &str, options: &[String], on_event: &mut dyn FnMut(&V)) -> R<V> {
@@ -80,9 +104,11 @@ pub fn run(eng: &Engine, question: &str, options: &[String], on_event: &mut dyn 
         if pre.left_today == 0 {
             return Err(format!("today's limit of {} tokens is used up. Use a local profile or raise [council] daily_tokens.", pre.daily));
         }
-        limit = limit.min(pre.left_today);
+        // 0 means no limit for the run, and that must not lift the daily one.
+        limit = if limit == 0 { pre.left_today } else { limit.min(pre.left_today) };
     }
-    let seat_list: Vec<V> = seats.iter().enumerate().map(|(i, m)| obj(vec![("model", st(m)), ("title", st(m)), ("lens", V::Num(i as f64)), ("fallbacks", str_arr(&fallbacks))])).collect();
+    let seat_list: Vec<V> =
+        seats.iter().enumerate().map(|(i, m)| obj(vec![("model", st(m)), ("title", st(m)), ("lens", V::Num(i as f64)), ("fallbacks", fallbacks_for(m, &fallbacks, &eng.cfg))])).collect();
     let mut step = k(
         "council_step",
         vec![(
@@ -91,7 +117,7 @@ pub fn run(eng: &Engine, question: &str, options: &[String], on_event: &mut dyn 
                 ("question", st(question)),
                 ("options", str_arr(options)),
                 ("seats", V::Arr(seat_list)),
-                ("chair", obj(vec![("model", st(&chair)), ("fallbacks", str_arr(&fallbacks))])),
+                ("chair", obj(vec![("model", st(&chair)), ("fallbacks", fallbacks_for(&chair, &fallbacks, &eng.cfg))])),
                 (
                     "limits",
                     obj(vec![
@@ -106,8 +132,10 @@ pub fn run(eng: &Engine, question: &str, options: &[String], on_event: &mut dyn 
         )],
     );
     if !step.get("error").s().is_empty() {
-        return Err(format!("{}. This profile has too few seats.", step.get("error").s()));
+        return Err(format!("{} (profile seats: {})", step.get("error").s(), seats.len()));
     }
+    // Reviewers read a compressed question. Keep what its references stand for.
+    eng.p.archive_put(step.get("stubs").arr())?;
     let mut redacted = 0.0;
     loop {
         for ev in step.get("events").arr() {

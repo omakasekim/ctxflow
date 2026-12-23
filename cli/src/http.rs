@@ -1,4 +1,5 @@
-//! One way out to the network. Keys travel in headers only, never in a URL, so errors cannot leak them.
+//! One way out to the network. Keys travel in headers only, never in a URL. Redirects are not followed, as the
+//! headers would go with them, and a key that a server repeats in its reply is taken out before anything reads it.
 //!
 //! TLS offers the hybrid X25519 + ML-KEM-768 key exchange (`X25519MLKEM768`, FIPS 203) first, so prompts and API
 //! keys recorded in transit today cannot be decrypted later by a quantum computer. A server that does not support it
@@ -29,7 +30,7 @@ fn tls_config(roots: RootCerts) -> TlsConfig {
 }
 
 fn agent_with(timeout_secs: u64, tls: TlsConfig) -> ureq::Agent {
-    ureq::Agent::config_builder().tls_config(tls).timeout_global(Some(Duration::from_secs(timeout_secs))).http_status_as_error(false).build().into()
+    ureq::Agent::config_builder().tls_config(tls).timeout_global(Some(Duration::from_secs(timeout_secs))).max_redirects(0).http_status_as_error(false).build().into()
 }
 
 fn agent(timeout_secs: u64) -> ureq::Agent {
@@ -47,7 +48,24 @@ pub fn post_json(url: &str, headers: &[(&str, String)], body: &str, timeout_secs
     for (k, v) in headers {
         req = req.header(*k, v.as_str());
     }
-    read(req.send(body).map_err(|e| e.to_string())?)
+    let hide = |text: String| headers.iter().fold(text, |t, (name, value)| hide_key(&t, name, value));
+    match req.send(body).map_err(|e| e.to_string()).and_then(read) {
+        Ok(r) => Ok(Resp { status: r.status, body: hide(r.body) }),
+        Err(e) => Err(hide(e)),
+    }
+}
+
+/// Header names that carry a key.
+const KEY_HEADERS: [&str; 3] = ["Authorization", "x-api-key", "x-goog-api-key"];
+
+fn hide_key(text: &str, header: &str, value: &str) -> String {
+    let key = value.strip_prefix("Bearer ").unwrap_or(value).trim();
+    // A shorter one is not a key, and removing it would only garble the reply.
+    if KEY_HEADERS.contains(&header) && key.len() >= 6 {
+        text.replace(key, "[key removed]")
+    } else {
+        text.to_string()
+    }
 }
 
 pub fn get(url: &str, timeout_secs: u64) -> R<Resp> {

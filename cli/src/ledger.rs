@@ -2,7 +2,7 @@
 //! account rather than per repository.
 use crate::backends::is_local;
 use crate::config::model_budget;
-use crate::util::{civil_from_days, ctxflow_home, days_from_civil, now};
+use crate::util::{civil_from_days, ctxflow_home, days_from_civil, log, now};
 use ctxflow_kernel::json::{obj, parse, st, V};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -24,8 +24,9 @@ pub fn record(spec: &str, input: u64, output: u64, kind: &str, estimated: bool, 
     }
     // One write per line, so parallel calls do not interleave.
     let line = format!("{}\n", obj(items).dump());
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(ledger_path()) {
-        let _ = f.write_all(line.as_bytes());
+    let written = OpenOptions::new().create(true).append(true).open(ledger_path()).and_then(|mut f| f.write_all(line.as_bytes()));
+    if let Err(e) = written {
+        log(&format!("usage was not recorded, so the daily limit does not count this call: {e}"));
     }
 }
 
@@ -55,8 +56,13 @@ pub fn pacific_midnight(t: f64) -> f64 {
     (local_day * 86400 - pacific_offset(guess)) as f64
 }
 
+/// Damaged bytes spoil their own line only. An unreadable ledger must not read as "nothing used".
+fn ledger_text() -> String {
+    fs::read(ledger_path()).map_or_else(|_| String::new(), |b| String::from_utf8_lossy(&b).into_owned())
+}
+
 fn entries_since(since: f64) -> Vec<V> {
-    let text = fs::read_to_string(ledger_path()).unwrap_or_default();
+    let text = ledger_text();
     text.lines().filter_map(parse).filter(|e| e.get("ts").n(0.0) >= since).collect()
 }
 
@@ -86,15 +92,15 @@ pub fn usage_window() -> BTreeMap<String, Usage> {
     let mut stats: BTreeMap<String, Usage> = BTreeMap::new();
     for e in entries_since(day_start.min(t - 60.0)) {
         let u = stats.entry(e.get("model").s().to_string()).or_default();
-        let (input, output) = (e.get("in").n(0.0) as u64, e.get("out").n(0.0) as u64);
+        let (input, output) = (nonneg_u64(e.get("in")), nonneg_u64(e.get("out")));
         let ts = e.get("ts").n(0.0);
         if ts >= t - 60.0 {
             u.rpm += 1;
-            u.tpm += input;
+            u.tpm = u.tpm.saturating_add(input);
         }
         if ts >= day_start {
             u.rpd += 1;
-            u.tpd += input + output;
+            u.tpd = u.tpd.saturating_add(input).saturating_add(output);
         }
     }
     stats
@@ -108,8 +114,7 @@ pub fn total_today(cfg: &V) -> u64 {
             let backend = e.get("model").s().split(':').next().unwrap_or("");
             backend != "echo" && !is_local(backend, cfg)
         })
-        .map(|e| e.get("in").n(0.0) as u64 + e.get("out").n(0.0) as u64)
-        .sum()
+        .fold(0u64, |sum, e| sum.saturating_add(nonneg_u64(e.get("in"))).saturating_add(nonneg_u64(e.get("out"))))
 }
 
 /// (reason, minute_only). No reason means the call fits. minute_only means waiting is an option.
@@ -121,9 +126,9 @@ pub fn check(cfg: &V, spec: &str, est_input: u64, est_output: u64) -> (Option<St
     let ratio = cfg.get("budget").get("safety_ratio").n(0.9);
     let used = usage_window().get(spec).copied().unwrap_or_default();
     let mut hits: Vec<(&str, String)> = Vec::new();
-    for (key, planned) in [("rpd", 1), ("tpd", est_input + est_output), ("rpm", 1), ("tpm", est_input)] {
+    for (key, planned) in [("rpd", 1), ("tpd", est_input.saturating_add(est_output)), ("rpm", 1), ("tpm", est_input)] {
         let limit = limits.get(key).n(0.0) as u64;
-        if limit > 0 && used.field(key) + planned > ((limit as f64 * ratio) as u64).max(1) {
+        if limit > 0 && used.field(key).saturating_add(planned) > ((limit as f64 * ratio) as u64).max(1) {
             hits.push((key, format!("{key} {}+{planned} > {:.0}% of {limit}", used.field(key), ratio * 100.0)));
         }
     }
@@ -200,7 +205,7 @@ impl StatsReport {
                     ("calls", V::Num(s.calls as f64)),
                     ("in", V::Num(s.input as f64)),
                     ("out", V::Num(s.output as f64)),
-                    ("total", V::Num((s.input + s.output) as f64)),
+                    ("total", V::Num(s.input.saturating_add(s.output) as f64)),
                     ("local", V::Bool(s.local)),
                     ("recorded_cost_usd", V::Num(s.recorded_cost_usd)),
                     ("estimated_cost_usd", V::Num(s.estimated_cost_usd)),
@@ -217,7 +222,7 @@ impl StatsReport {
                     ("calls", V::Num(s.calls as f64)),
                     ("in", V::Num(s.input as f64)),
                     ("out", V::Num(s.output as f64)),
-                    ("total", V::Num((s.input + s.output) as f64)),
+                    ("total", V::Num(s.input.saturating_add(s.output) as f64)),
                     ("cost_usd", V::Num(s.cost_usd)),
                 ])
             })
@@ -387,7 +392,7 @@ pub fn summarize_text(text: &str, cfg: &V, now_ts: f64, days: Option<u64>, proje
 }
 
 pub fn summarize(cfg: &V, days: Option<u64>, project_filter: Option<&str>) -> StatsReport {
-    let text = fs::read_to_string(ledger_path()).unwrap_or_default();
+    let text = ledger_text();
     summarize_text(&text, cfg, now(), days, project_filter)
 }
 

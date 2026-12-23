@@ -76,6 +76,18 @@ pub fn say(text: &str) {
     let _ = out.flush();
 }
 
+/// Text whose bytes matter: written as it is to a file or a pipe. A terminal would act on control
+/// codes in it, so there they are left out, and the reader is told.
+pub fn write_exact(text: &str) {
+    let shown = if std::io::stdout().is_terminal() { for_terminal(text) } else { text.to_string() };
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(shown.as_bytes());
+    let _ = out.flush();
+    if shown != text.replace('\r', "") {
+        dim("\n── control or hidden characters are not shown on a terminal; send the output to a file for the exact bytes");
+    }
+}
+
 pub fn strs(v: &V) -> Vec<String> {
     v.arr().iter().map(|x| x.s().to_string()).collect()
 }

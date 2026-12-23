@@ -2,6 +2,7 @@
 //! The files keep the format of earlier versions, so existing projects continue to work.
 use crate::config::{CONFIG_DIR, CONFIG_FILE, DEFAULT_TOML};
 use crate::util::{fs_meta_is_link, hex, log, now, random_bytes, stamp, str_arr, strs, write_new, R};
+use ctxflow_kernel::compress::id_matches;
 use ctxflow_kernel::json::{obj, parse, st, V};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -168,10 +169,12 @@ impl Project {
         Ok(dest)
     }
 
-    /// Originals of everything pruned from prompts, addressed by content hash.
-    pub fn archive_put(&self, stubs: &[V]) -> R<()> {
+    /// Originals of everything pruned from prompts, addressed by content hash. False if another
+    /// original already has one of these ids: the caller then keeps the text whole, as a reference
+    /// must never lead to the wrong content.
+    pub fn archive_put(&self, stubs: &[V]) -> R<bool> {
         if stubs.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let d = self.inside(".ctxflow/archive")?;
         fs::create_dir_all(&d).map_err(|e| e.to_string())?;
@@ -186,19 +189,32 @@ impl Project {
                 continue;
             }
             let path = self.inside(&format!(".ctxflow/archive/{id}"))?;
-            if !path.exists() {
-                write_new(&path, stub.get("body").s().as_bytes())?;
+            let body = stub.get("body").s();
+            match fs::read(&path) {
+                Ok(saved) if saved == body.as_bytes() => {}
+                Ok(saved) if std::str::from_utf8(&saved).is_ok_and(|t| id_matches(id, t)) => {
+                    log(&format!("another original is stored as #{id}; this text was not compressed"));
+                    return Ok(false);
+                }
+                // Missing, or damaged since it was written.
+                _ => write_new(&path, body.as_bytes())?,
             }
         }
-        Ok(())
+        Ok(true)
     }
 
+    /// The original behind a reference. One that no longer matches its id is not returned.
     pub fn archive_get(&self, reference: &str) -> Option<String> {
         let ident = reference.trim_start_matches('#');
         if ident.is_empty() || !ident.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
-        fs::read_to_string(self.inside(&format!(".ctxflow/archive/{ident}")).ok()?).ok()
+        let body = fs::read_to_string(self.inside(&format!(".ctxflow/archive/{ident}")).ok()?).ok()?;
+        if !id_matches(ident, &body) {
+            log(&format!("the file stored as #{ident} has changed and is not used"));
+            return None;
+        }
+        Some(body)
     }
 
     pub fn read_doc(&self, name: &str) -> String {

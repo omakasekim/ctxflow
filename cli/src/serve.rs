@@ -11,6 +11,7 @@ use crate::backends::{self, ollama_auto};
 use crate::ledger;
 use crate::state::Project;
 use crate::util::{find_in_path, hex, R};
+use ctxflow_kernel::compress::estimate;
 use ctxflow_kernel::json::{obj, parse, st, V};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -84,6 +85,13 @@ impl Request {
     }
 }
 
+/// Reads what is there, waiting no longer than the request's own deadline.
+fn read_some(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant) -> Option<usize> {
+    let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+    stream.set_read_timeout(Some(left)).ok()?;
+    stream.read(chunk).ok().filter(|n| *n > 0)
+}
+
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut buf = Vec::with_capacity(4096);
@@ -92,13 +100,10 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i;
         }
-        if buf.len() > MAX_HEADER || Instant::now() > deadline {
+        if buf.len() > MAX_HEADER {
             return None;
         }
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
+        let n = read_some(stream, &mut chunk, deadline)?;
         buf.extend_from_slice(&chunk[..n]);
     };
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
@@ -114,13 +119,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         return None;
     }
     while body.len() < length {
-        if Instant::now() > deadline {
-            return None;
-        }
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
+        let n = read_some(stream, &mut chunk, deadline)?;
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(length);
@@ -139,7 +138,7 @@ fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
         _ => "Bad Gateway",
     };
     let head =
-        format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", body.len());
+        format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n", body.len());
     let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
 }
 
@@ -223,18 +222,24 @@ fn llm(stream: &mut TcpStream, sh: &Shared, body: &[u8]) {
         return error_json(stream, 429, &format!("today's limit of {daily} tokens is used up"));
     }
     let max = req.get("max_tokens").n(500.0) as u64;
-    if let (Some(reason), _) = ledger::check(cfg, model, prompt.len() as u64 / 4, max) {
+    if let (Some(reason), _) = ledger::check(cfg, model, (estimate(system) + estimate(prompt)) as u64, max) {
         return error_json(stream, 429, &reason);
     }
     match backends::call(model, system, prompt, cfg, Some(max)) {
         Ok(r) => {
-            let input = if r.input_tokens > 0 { r.input_tokens } else { prompt.len() as u64 / 4 };
-            let output = if r.output_tokens > 0 { r.output_tokens } else { r.text.len() as u64 / 4 };
-            ledger::record(model, input, output, &format!("app/{}", req.get("kind").s()), r.estimated, &sh.root, r.cost_usd);
+            ledger::record(model, r.input_tokens, r.output_tokens, &format!("app/{}", req.get("kind").s()), r.estimated, &sh.root, r.cost_usd);
             respond_json(
                 stream,
                 200,
-                &obj(vec![("text", st(&r.text)), ("input", V::Num(input as f64)), ("output", V::Num(output as f64)), ("local", V::Bool(local)), ("removed", V::Num(r.redacted as f64))]),
+                &obj(vec![
+                    ("text", st(&r.text)),
+                    ("model", st(&r.model)),
+                    ("truncated", V::Bool(r.truncated)),
+                    ("input", V::Num(r.input_tokens as f64)),
+                    ("output", V::Num(r.output_tokens as f64)),
+                    ("local", V::Bool(local)),
+                    ("removed", V::Num(r.redacted as f64)),
+                ]),
             );
         }
         Err(e) => error_json(stream, 502, &e.msg),
@@ -242,7 +247,7 @@ fn llm(stream: &mut TcpStream, sh: &Shared, body: &[u8]) {
 }
 
 fn handle(mut stream: TcpStream, sh: &Shared) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let Some(req) = read_request(&mut stream) else { return };
     // A hostile page can reach localhost. Host stops DNS rebinding, Origin stops cross-site posts,
     // and the token stops anything that was not given the start-up URL.

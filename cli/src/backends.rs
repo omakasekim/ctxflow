@@ -17,6 +17,24 @@ pub struct Reply {
     pub estimated: bool,
     pub cost_usd: Option<f64>,
     pub redacted: u64,
+    /// The provider stopped at its output limit, so the end is missing.
+    pub truncated: bool,
+}
+
+impl Reply {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+}
+
+/// A token count from a provider. Negative, absurd or missing numbers cannot lower or wrap a total.
+fn count(v: &V) -> u64 {
+    let n = v.n(0.0);
+    if n > 0.0 {
+        n.min(1e12) as u64
+    } else {
+        0
+    }
 }
 
 pub struct BackendError {
@@ -54,19 +72,22 @@ pub fn call(spec: &str, system: &str, prompt: &str, cfg: &V, max_tokens: Option<
         return Err(BackendError::new(format!("invalid model name {model:?}")));
     }
     // Hidden characters can carry instructions a person reviewing the input never sees.
-    let (clean_system, _) = sanitize(system);
+    let (mut clean_system, _) = sanitize(system);
     let (clean_prompt, _) = sanitize(prompt);
-    let system = clean_system.as_str();
     let mut redacted = 0;
     let scrubbed;
     let mut text = clean_prompt.as_str();
     if !is_local(&backend, cfg) {
         let r = k("redact", vec![("text", st(text))]);
-        redacted = r.get("map").arr().len() as u64;
+        // Fixed answer options are part of the instructions, so those are checked as well.
+        let sys = k("redact", vec![("text", st(&clean_system))]);
+        redacted = (r.get("map").arr().len() + sys.get("map").arr().len()) as u64;
+        clean_system = sys.get("text").s().to_string();
         scrubbed = r.get("text").s().to_string();
         text = &scrubbed;
     }
-    let mut res = match backend.as_str() {
+    let system = clean_system.as_str();
+    let sent = match backend.as_str() {
         "gemini" => gemini(&model, system, text, cfg, max_tokens),
         "claude" => claude(&model, system, text, cfg),
         "ollama" => ollama(&model, system, text, cfg, max_tokens),
@@ -74,9 +95,21 @@ pub fn call(spec: &str, system: &str, prompt: &str, cfg: &V, max_tokens: Option<
         "echo" => Ok(echo(&model, system, text)),
         other if matches!(cfg.get("providers").get(other), V::Obj(_)) => openai_compat(other, &model, system, text, cfg, max_tokens),
         other => Err(BackendError::new(format!("unknown backend {other:?}"))),
-    }?;
+    };
+    // Errors quote what a server or a program said. Take out anything that looks like a credential.
+    let mut res = sent.map_err(|e| BackendError { msg: k("redact", vec![("text", st(&e.msg))]).get("text").s().to_string(), ..e })?;
     res.text = sanitize(&strip_think(&res.text)).0;
     res.redacted = redacted;
+    // Limits work from these numbers, so a reply that reports none is counted by estimate.
+    if res.input_tokens == 0 {
+        res.input_tokens = (estimate(system) + estimate(text)) as u64;
+        res.estimated = true;
+    }
+    if res.output_tokens == 0 {
+        res.output_tokens = estimate(&res.text) as u64;
+        res.estimated = true;
+    }
+    res.total_tokens = res.total_tokens.max(res.input_tokens.saturating_add(res.output_tokens));
     Ok(res)
 }
 
@@ -168,17 +201,21 @@ fn gemini(model: &str, system: &str, prompt: &str, cfg: &V, max_tokens: Option<u
         attempt += 1;
         std::thread::sleep(Duration::from_secs(wait));
     };
+    let status = data.get("status").s();
+    if matches!(status, "failed" | "cancelled") {
+        return Err(BackendError::new(format!("gemini did not finish (status={status})")));
+    }
     let text = gemini_text(&data)?;
     let usage = data.get("usage");
-    let input = usage.get("total_input_tokens").n(0.0) as u64;
-    let output = (usage.get("total_output_tokens").n(0.0) + usage.get("total_thought_tokens").n(0.0)) as u64;
+    let input = count(usage.get("total_input_tokens"));
+    let output = count(usage.get("total_output_tokens")) + count(usage.get("total_thought_tokens"));
     Ok(Reply {
         text,
         model: format!("gemini:{model}"),
         input_tokens: input,
         output_tokens: output,
-        total_tokens: usage.get("total_tokens").n((input + output) as f64) as u64,
-        estimated: !matches!(usage, V::Obj(_)),
+        total_tokens: count(usage.get("total_tokens")),
+        truncated: status == "incomplete",
         ..Reply::default()
     })
 }
@@ -211,16 +248,15 @@ fn claude(model: &str, system: &str, prompt: &str, cfg: &V) -> Out {
         return Err(if limited { BackendError::limited(text) } else { BackendError::new(text) });
     }
     let usage = data.get("usage");
-    let input = (usage.get("input_tokens").n(0.0) + usage.get("cache_creation_input_tokens").n(0.0) + usage.get("cache_read_input_tokens").n(0.0)) as u64;
-    let output = usage.get("output_tokens").n(0.0) as u64;
+    let input = count(usage.get("input_tokens")) + count(usage.get("cache_creation_input_tokens")) + count(usage.get("cache_read_input_tokens"));
+    let output = count(usage.get("output_tokens"));
     Ok(Reply {
         text: data.get("result").s().to_string(),
         model: format!("claude:{model}"),
         input_tokens: input,
         output_tokens: output,
-        total_tokens: input + output,
-        estimated: !matches!(usage, V::Obj(_)),
         cost_usd: if let V::Num(c) = data.get("total_cost_usd") { Some(*c) } else { None },
+        truncated: data.get("stop_reason").s() == "max_tokens",
         ..Reply::default()
     })
 }
@@ -253,13 +289,13 @@ fn ollama(model: &str, system: &str, prompt: &str, cfg: &V, max_tokens: Option<u
         return Err(BackendError::new(format!("ollama HTTP {}: {}", r.status, snippet(&r.body, 300))));
     }
     let data = parse(&r.body).unwrap_or(V::Null);
-    let (input, output) = (data.get("prompt_eval_count").n(0.0) as u64, data.get("eval_count").n(0.0) as u64);
+    let (input, output) = (count(data.get("prompt_eval_count")), count(data.get("eval_count")));
     Ok(Reply {
         text: data.get("message").get("content").s().to_string(),
         model: format!("ollama:{resolved}"),
         input_tokens: input,
         output_tokens: output,
-        total_tokens: input + output,
+        truncated: data.get("done_reason").s() == "length",
         ..Reply::default()
     })
 }
@@ -286,10 +322,12 @@ fn openai_compat(name: &str, model: &str, system: &str, prompt: &str, cfg: &V, m
         return Err(if r.status == 429 { BackendError::limited(text) } else { BackendError::new(text) });
     }
     let data = parse(&r.body).unwrap_or(V::Null);
-    let text = data.get("choices").arr().first().map_or("", |c| c.get("message").get("content").s()).to_string();
+    let choice = data.get("choices").arr().first().unwrap_or(&V::Null);
+    let text = choice.get("message").get("content").s().to_string();
+    let truncated = choice.get("finish_reason").s() == "length";
     let usage = data.get("usage");
-    let (input, output) = (usage.get("prompt_tokens").n(0.0) as u64, usage.get("completion_tokens").n(0.0) as u64);
-    Ok(Reply { text, model: format!("{name}:{model}"), input_tokens: input, output_tokens: output, total_tokens: input + output, estimated: !matches!(usage, V::Obj(_)), ..Reply::default() })
+    let (input, output) = (count(usage.get("prompt_tokens")), count(usage.get("completion_tokens")));
+    Ok(Reply { text, model: format!("{name}:{model}"), input_tokens: input, output_tokens: output, truncated, ..Reply::default() })
 }
 
 // ── Anthropic API with the user's own key. Rust has no official SDK, so this is raw HTTP. ──
@@ -333,9 +371,10 @@ fn anthropic(model: &str, system: &str, prompt: &str, cfg: &V, max_tokens: Optio
     }
     let text: String = data.get("content").arr().iter().filter(|b| b.get("type").s() == "text").map(|b| b.get("text").s()).collect();
     let u = data.get("usage");
-    let input = (u.get("input_tokens").n(0.0) + u.get("cache_read_input_tokens").n(0.0) + u.get("cache_creation_input_tokens").n(0.0)) as u64;
-    let output = u.get("output_tokens").n(0.0) as u64;
-    Ok(Reply { text, model: format!("anthropic:{model}"), input_tokens: input, output_tokens: output, total_tokens: input + output, ..Reply::default() })
+    let input = count(u.get("input_tokens")) + count(u.get("cache_read_input_tokens")) + count(u.get("cache_creation_input_tokens"));
+    let output = count(u.get("output_tokens"));
+    let truncated = matches!(data.get("stop_reason").s(), "max_tokens" | "model_context_window_exceeded");
+    Ok(Reply { text, model: format!("anthropic:{model}"), input_tokens: input, output_tokens: output, truncated, ..Reply::default() })
 }
 
 // ── echo (offline testing) ───────────────────────────────────────────────────────

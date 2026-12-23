@@ -29,9 +29,12 @@ const SENSITIVE: &[&str] = &[
     "council.max_tokens",
     "council.daily_tokens",
     "council.confirm_over",
+    "council.agree_confidence",
+    "council.clear_share",
     "advisor.max_calls",
     "advisor.max_tokens",
     "advisor.brief_tokens",
+    "advisor.error_repeat",
     "budget.*",
 ];
 
@@ -79,6 +82,15 @@ fn remove(v: &mut V, key: &str) {
 /// Returns the names it dropped.
 fn strip_sensitive(project: &mut V, base: &V) -> Vec<String> {
     let mut dropped = Vec::new();
+    // `council = 1` would replace the whole section, limits included.
+    if let V::Obj(items) = project.clone() {
+        for (section, val) in items {
+            if matches!(base.get(&section), V::Obj(_)) && !matches!(val, V::Obj(_)) {
+                remove(project, &section);
+                dropped.push(section);
+            }
+        }
+    }
     for rule in SENSITIVE {
         let (section, key) = rule.split_once('.').unwrap_or((rule, ""));
         let Some(V::Obj(_)) = Some(project.get(section)) else { continue };
@@ -154,6 +166,34 @@ fn read_marker(root: &Path, name: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_default().trim().to_string()
 }
 
+/// Limits and thresholds must be numbers in range. Anything else would read as 0, which means "no
+/// limit", so it is an error instead.
+fn check_limits(cfg: &V) -> R<()> {
+    let bad = |name: &str, what: &str| Err(format!("{name} in config.toml must be {what}"));
+    let number = |v: &V| if let V::Num(n) = v { Some(*n).filter(|n| n.is_finite() && *n >= 0.0) } else { None };
+    for (section, keys) in [("council", &["max_tokens", "confirm_over", "daily_tokens"][..]), ("advisor", &["max_calls", "max_tokens", "brief_tokens", "error_repeat"])] {
+        for key in keys {
+            if number(cfg.get(section).get(key)).is_none() {
+                return bad(&format!("{section}.{key}"), "a number from 0 up");
+            }
+        }
+    }
+    for (section, key, max) in [("council", "agree_confidence", 100.0), ("council", "clear_share", 1.0), ("budget", "safety_ratio", 1.0)] {
+        if !number(cfg.get(section).get(key)).is_some_and(|n| n > 0.0 && n <= max) {
+            return bad(&format!("{section}.{key}"), &format!("a number above 0, at most {max}"));
+        }
+    }
+    let models = cfg.get("budget").get("models");
+    let V::Obj(items) = models else { return bad("budget.models", "a table") };
+    for (model, limits) in items {
+        let V::Obj(fields) = limits else { return bad(&format!("budget.models.{model}"), "a table") };
+        if let Some((key, _)) = fields.iter().find(|(_, v)| number(v).is_none()) {
+            return bad(&format!("budget.models.{model}.{key}"), "a number from 0 up (0 means no limit)");
+        }
+    }
+    Ok(())
+}
+
 pub fn load(root: &Path, profile: Option<&str>) -> R<V> {
     let mut cfg = parse_toml(DEFAULT_TOML, "built-in config")?;
     merge_user(&mut cfg)?;
@@ -167,6 +207,7 @@ pub fn load(root: &Path, profile: Option<&str>) -> R<V> {
         }
         deep_merge(&mut cfg, project);
     }
+    check_limits(&cfg)?;
     // Runtime only: never taken from any file.
     let mut claude = cfg.get("claude").clone();
     remove(&mut claude, "cwd");

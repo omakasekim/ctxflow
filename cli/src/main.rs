@@ -12,7 +12,7 @@ mod util;
 
 use crate::engine::{AskOptions, Engine};
 use crate::state::{Project, Session};
-use crate::util::{dim, for_terminal, say, strs, write_new, R};
+use crate::util::{dim, for_terminal, say, strs, write_exact, write_new, R};
 use ctxflow_kernel::compress::estimate;
 use ctxflow_kernel::json::V;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,9 +47,12 @@ Decide
   scout [MSG]                 cheap read-only repository search; returns a summary
 
 Keep state
+  compress [TEXT] [-f FILE] [--json]
+                              shorten long code, logs and repeats; the originals are stored
+  expand [TEXT] [-f FILE] [--exact] [--only ID]... [--json]
+                              replace [#id ...] references with the stored originals.
+                              --exact undoes one `compress`, byte for byte
   show ID                     print a stored original by id
-  expand [TEXT] [-f FILE] [--only ID]... [--json]
-                              replace [#id ...] references with the stored originals
   stats [--days N] [--here] [--json]  calls, tokens and cost from the usage ledger
   status                      session size and token usage against budgets
   line                        one status line (no model calls)
@@ -333,9 +336,44 @@ fn cmd_show(g: &Global, args: &[String]) -> R<()> {
         return Err(format!("nothing stored under {id}"));
     };
     // Exact bytes: this is the promise of the archive, so no newline is added.
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(body.as_bytes());
-    let _ = out.flush();
+    write_exact(&body);
+    Ok(())
+}
+
+/// Text for `compress` and `expand`, unchanged. Bytes that are not UTF-8 could only be passed on
+/// altered, so they are refused.
+fn exact_input(a: &Parsed, command: &str) -> R<String> {
+    let (bytes, what) = match a.one("--file") {
+        Some(f) => (std::fs::read(f).map_err(|e| format!("{f}: {e}"))?, f),
+        None if !a.pos.is_empty() => return Ok(a.pos.join(" ")),
+        None if !std::io::stdin().is_terminal() => {
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            (bytes, "stdin")
+        }
+        None => return Err(format!("{command} needs text, -f FILE or stdin")),
+    };
+    String::from_utf8(bytes).map_err(|_| format!("{what} is not UTF-8 text"))
+}
+
+/// Shortens text and stores what it takes out. `expand --exact` gives the text back.
+fn cmd_compress(g: &Global, args: &[String]) -> R<()> {
+    let a = parse_args(args, &[("-f", "--file", true), ("", "--json", false)])?;
+    let eng = g.engine(true)?;
+    let text = exact_input(&a, "compress")?;
+    let mut r = eng.compress(&text);
+    if !eng.p.archive_put(r.get("stubs").arr())? {
+        return Err("an original could not be stored under its id, so nothing was compressed".to_string());
+    }
+    let n = |r: &V, key: &str| r.get(key).n(0.0) as u64;
+    let (before, after, stored) = (n(&r, "before"), n(&r, "after"), r.get("stubs").arr().len());
+    if a.has("--json") {
+        r.set("stubs", V::Arr(r.get("stubs").arr().iter().map(|s| s.get("id").clone()).collect()));
+        say(&r.dump());
+        return Ok(());
+    }
+    write_exact(r.get("text").s());
+    dim(&format!("── ~{before} to ~{after} tokens (estimated, not from a tokenizer) · {stored} original(s) stored"));
     Ok(())
 }
 
@@ -426,7 +464,12 @@ fn run_council(eng: &Engine, question: &str, f: &CouncilFlags) -> R<()> {
         }
     }
     let mut s = eng.p.load_session();
-    s.spent_tokens += (used_in + used_out) as u64;
+    s.spent_tokens = s.spent_tokens.saturating_add((used_in + used_out) as u64);
+    if mode == "failed" {
+        eng.p.save_session(&s)?;
+        // With --json the caller reads `mode`.
+        return if json { Ok(()) } else { Err("no model answered".to_string()) };
+    }
     let short = |t: &str, n: usize| t.chars().take(n).collect::<String>();
     s.pending_progress.push(format!("- council ({mode}): {} -> {}", short(question, 80), short(final_text, 160)));
     eng.p.save_session(&s)
@@ -522,25 +565,18 @@ fn cmd_stats(g: &Global, args: &[String]) -> R<()> {
 
 /// Replaces `[#id ...]` references in text with the originals stored in this project's archive.
 fn cmd_expand(g: &Global, args: &[String]) -> R<()> {
-    let a = parse_args(args, &[("-f", "--file", true), ("", "--only", true), ("", "--json", false)])?;
+    let a = parse_args(args, &[("-f", "--file", true), ("", "--only", true), ("", "--exact", false), ("", "--json", false)])?;
     let eng = g.engine(true)?;
-    let text = match a.one("--file") {
-        Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?,
-        None if !a.pos.is_empty() => a.pos.join(" "),
-        None if !std::io::stdin().is_terminal() => {
-            let mut bytes = Vec::new();
-            std::io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            String::from_utf8_lossy(&bytes).into_owned()
-        }
-        None => return Err("expand needs text, -f FILE or stdin".to_string()),
-    };
+    let text = exact_input(&a, "expand")?;
+    let levels = if a.has("--exact") { 1 } else { 8 };
     // Collect the originals the text needs, and the ones those originals refer to, level by level.
     let mut archive: Vec<(String, V)> = Vec::new();
+    let mut looked = BTreeSet::new();
     let mut frontier = ctxflow_kernel::compress::ref_ids(&text);
-    for _ in 0..8 {
+    for _ in 0..levels {
         let mut next = Vec::new();
         for id in frontier {
-            if archive.len() >= 4096 || archive.iter().any(|(k, _)| *k == id) {
+            if !looked.insert(id.clone()) {
                 continue;
             }
             if let Some(body) = eng.p.archive_get(&id) {
@@ -554,21 +590,19 @@ fn cmd_expand(g: &Global, args: &[String]) -> R<()> {
         frontier = next;
     }
     let only: Vec<V> = a.many("--only").iter().map(|s| V::Str(s.clone())).collect();
-    let r = util::k("expand", vec![("text", V::Str(text)), ("archive", V::Obj(archive)), ("only", V::Arr(only)), ("max_depth", V::Num(8.0))]);
+    let r = util::k("expand", vec![("text", V::Str(text)), ("archive", V::Obj(archive)), ("only", V::Arr(only)), ("max_depth", V::Num(levels as f64))]);
     if a.has("--json") {
         say(&r.dump());
         return Ok(());
     }
     // The text itself, unchanged around the references, so the output can be piped on.
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(r.get("text").s().as_bytes());
-    let _ = out.flush();
+    write_exact(r.get("text").s());
     let missing = r.get("missing").arr();
     if !missing.is_empty() {
         dim(&format!("── not in this project's archive: {}", missing.iter().map(|m| m.s()).collect::<Vec<_>>().join(", ")));
     }
     if r.get("truncated").b() {
-        dim("── output truncated at the expansion limit");
+        return Err("the output stops at the expansion limit, so it is not complete".to_string());
     }
     Ok(())
 }
@@ -897,6 +931,7 @@ fn run() -> R<()> {
         "chat" => cmd_chat(&g, rest),
         "status" => cmd_status(&g),
         "show" => cmd_show(&g, rest),
+        "compress" => cmd_compress(&g, rest),
         "expand" => cmd_expand(&g, rest),
         "stats" => cmd_stats(&g, rest),
         "council" => cmd_council(&g, rest),
