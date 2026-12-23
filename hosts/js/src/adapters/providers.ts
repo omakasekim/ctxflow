@@ -40,18 +40,31 @@ function stripThink(text: string): string {
   return text.replace(/<think>[\s\S]*?<\/think>\s*/g, '');
 }
 
+// Takes the key out of what a server says about it.
+function hideKeys(text: string, headers: Record<string, string>): string {
+  for (const value of Object.values(headers)) {
+    const key = value.replace(/^Bearer /, '');
+    if (key.length >= 6) text = text.split(key).join('[key removed]');
+  }
+  return text;
+}
+
 async function post(url: string, headers: Record<string, string>, body: unknown, label: string, signal?: AbortSignal): Promise<any> {
   let res: Response;
   try {
-    res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body), signal });
+    res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body), signal, redirect: 'error' });
   } catch (err: any) {
-    throw new ProviderError(label + ' unavailable: ' + (err?.message || err));
+    throw new ProviderError(label + ' unavailable: ' + hideKeys(String(err?.message || err), headers));
   }
   if (!res.ok) {
-    const detail = (await res.text()).slice(0, 300);
+    const detail = hideKeys(await res.text(), headers).slice(0, 300);
     throw new ProviderError(label + ' HTTP ' + res.status + ': ' + detail);
   }
-  return res.json();
+  try {
+    return await res.json();
+  } catch {
+    throw new ProviderError(label + ' sent a reply that is not JSON');
+  }
 }
 
 async function gemini(model: string, c: any, cfg: ProviderConfig, signal?: AbortSignal) {
@@ -68,7 +81,7 @@ async function gemini(model: string, c: any, cfg: ProviderConfig, signal?: Abort
   const text = (data.candidates?.[0]?.content?.parts || []).map((p: any) => p.text || '').join('');
   if (!text) throw new ProviderError('gemini returned no text (' + (data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason || 'unknown') + ')');
   const u = data.usageMetadata || {};
-  return { text, input: u.promptTokenCount || 0, output: (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0) };
+  return { text, input: u.promptTokenCount || 0, output: (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0), truncated: data.candidates?.[0]?.finishReason === 'MAX_TOKENS' };
 }
 
 async function compat(label: string, base: string, key: string, model: string, c: any, local: boolean, signal?: AbortSignal) {
@@ -79,13 +92,14 @@ async function compat(label: string, base: string, key: string, model: string, c
     max_tokens: local ? Math.max(c.max_tokens * 3, 1024) : c.max_tokens
   }, label, signal);
   const u = data.usage || {};
-  return { text: data.choices?.[0]?.message?.content || '', input: u.prompt_tokens || 0, output: u.completion_tokens || 0 };
+  const choice = data.choices?.[0];
+  return { text: choice?.message?.content || '', input: u.prompt_tokens || 0, output: u.completion_tokens || 0, truncated: choice?.finish_reason === 'length' };
 }
 
-async function ollamaAuto(host: string): Promise<string> {
+async function ollamaAuto(host: string, signal?: AbortSignal): Promise<string> {
   let names: string[] = [];
   try {
-    const res = await fetch(host + '/api/tags');
+    const res = await fetch(host + '/api/tags', { signal });
     names = ((await res.json()).models || []).map((m: any) => m.name);
   } catch (err: any) {
     throw new ProviderError('ollama unavailable: ' + (err?.message || err));
@@ -122,7 +136,8 @@ async function claudeCli(model: string, c: any, cfg: ProviderConfig, signal?: Ab
       resolve({
         text: data.result,
         input: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0),
-        output: u.output_tokens || 0
+        output: u.output_tokens || 0,
+        truncated: data.stop_reason === 'max_tokens'
       });
     });
     proc.stdin.end(c.prompt);
@@ -135,11 +150,14 @@ export function makeTransport(cfg: ProviderConfig = {}) {
     const local = isLocalModel(spec, cfg);
     let c = call;
     if (!local && cfg.scrub) {
+      // Fixed answer options are part of the instructions, so those are checked as well.
       const s = cfg.scrub(call.prompt);
-      if (s.removed) cfg.onScrub?.(s.removed);
-      c = { ...call, prompt: s.text };
+      const sys = cfg.scrub(call.system);
+      if (s.removed + sys.removed) cfg.onScrub?.(s.removed + sys.removed);
+      c = { ...call, prompt: s.text, system: sys.text };
     }
-    let r: { text: string; input: number; output: number };
+    let r: { text: string; input: number; output: number; truncated?: boolean };
+    let answered = spec;
     if (backend === 'gemini') {
       r = await gemini(model, c, cfg, signal);
     } else if (backend === 'anthropic') {
@@ -148,7 +166,9 @@ export function makeTransport(cfg: ProviderConfig = {}) {
       r = await claudeCli(model, c, cfg, signal);
     } else if (backend === 'ollama') {
       const host = cfg.ollamaHost || 'http://127.0.0.1:11434';
-      r = await compat('ollama', host + '/v1', '', model === 'auto' ? await ollamaAuto(host) : model, c, true, signal);
+      const name = model === 'auto' ? await ollamaAuto(host, signal) : model;
+      answered = 'ollama:' + name;
+      r = await compat('ollama', host + '/v1', '', name, c, true, signal);
     } else if (backend === 'mlx') {
       let last: any;
       r = null as any;
@@ -170,6 +190,6 @@ export function makeTransport(cfg: ProviderConfig = {}) {
       if (p.api_key_env && !key) throw new ProviderError(p.api_key_env + ' is not set');
       r = await compat(backend, p.base_url, key, model, c, !!p.local, signal);
     }
-    return { ...r, text: stripThink(r.text), local };
+    return { ...r, text: stripThink(r.text), local, model: answered };
   };
 }

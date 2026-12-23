@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 const entry = process.env.CTXFLOW_HOST || '../src/index.ts';
-const { loadKernel, runCouncil, estimateCouncil, preflightCouncil, expandRefs, unredactText, makeTransport, makeScrubber, parseModel, isLocalModel } = await import(entry);
+const { loadKernel, runCouncil, estimateCouncil, preflightCouncil, expandRefs, unredactText, compressText, restoreText, makeTransport, makeScrubber, parseModel, isLocalModel } = await import(entry);
 const kernel = await loadKernel(fs.readFileSync(new URL('../dist/kernel.wasm', import.meta.url)));
 
 const card = (s, c = 90) => JSON.stringify({ stance: s, answer: `Use ${s}.`, confidence: c, reasons: ['r'], risks: ['x'], would_change: 'load' });
@@ -220,4 +220,92 @@ test('expandRefs restores collapsed logs and honours only', () => {
   const skipped = expandRefs(kernel, c.text, archive, ['000000000000']);
   assert.equal(skipped.text, c.text);
   assert.deepEqual(skipped.expanded, []);
+});
+
+test('the shipped WebAssembly gives the recorded native results', () => {
+  const lines = fs.readFileSync(new URL('../../../kernel/tests/vectors.jsonl', import.meta.url), 'utf8').trim().split('\n');
+  assert.ok(lines.length > 100);
+  for (const [i, line] of lines.entries()) {
+    const { in: { op, ...args }, out } = JSON.parse(line);
+    assert.deepEqual(kernel.call(op, args), out, `line ${i + 1}: ${op}`);
+  }
+});
+
+test('compressText and restoreText are exact inverses, and a missing original is an error', () => {
+  const log = '2026-11-21 10:00:00 INFO tick\r\n'.repeat(60);
+  for (const text of ['', 'a  \r\n\r\n\r\nb\t', `x\n${log}[#0123456789ab code 3 lines]\n\n`, '\u0000\u202e 한글 😀\n'.repeat(40)]) {
+    const c = compressText(kernel, text);
+    assert.equal(restoreText(kernel, c.text, c.stubs), text);
+  }
+  const c = compressText(kernel, log);
+  assert.equal(c.stubs.length, 1);
+  assert.throws(() => restoreText(kernel, c.text, []), /missing originals/);
+});
+
+test('empty, late and cut-off replies are failures, not answers', async () => {
+  const base = fake({ b: 'x', f: 'x' });
+  const run = (a, extra = {}) => runCouncil(kernel, async (m, c, s) => (m === 'a' ? a(c, s) : base(m, c)), {
+    question: 'q', seats: [{ model: 'a', title: 'A' }, { model: 'b', title: 'B' }], chair: { model: 'z' }, limits: { mode: 'auto' }, ...extra
+  });
+  assert.equal((await run(async () => ({ text: ' \n', input: 5, output: 0, local: false }))).mode, 'single');
+  const started = Date.now();
+  assert.equal((await run(() => new Promise(() => {}), { timeoutMs: 100 })).mode, 'single');
+  assert.ok(Date.now() - started < 3000);
+  const cut = await run(async (c) => ({ text: c.kind === 'card' ? card('x') : '{}', input: 5, output: 5, local: false, truncated: true }));
+  assert.notEqual(cut.mode, 'agreed');
+});
+
+test('a cancelled run is not reported as a failed one', async () => {
+  const ac = new AbortController();
+  const hang = (model, call, signal) => new Promise((_, no) => signal.addEventListener('abort', () => no(new Error('stopped'))));
+  const run = runCouncil(kernel, hang, { question: 'q', seats: seats('a', 'b'), chair: { model: 'z' }, signal: ac.signal });
+  setTimeout(() => ac.abort(), 20);
+  await assert.rejects(run, /aborted/);
+});
+
+test('a reply that reports no usage still counts, and a bad limit is refused', async () => {
+  const silent = async (model, call) => ({ ...(await fake({ a: 'one', b: 'two' })(model, call)), input: undefined, output: NaN });
+  const spent = [];
+  const r = await runCouncil(kernel, silent, { question: 'q', seats: seats('a', 'b'), chair: { model: 'z' }, limits: { max_tokens: 600 }, onUsage: (m, i, o) => spent.push(i + o) });
+  assert.equal(r.mode, 'budget');
+  assert.ok(spent.every((n) => n > 50), String(spent));
+  for (const max_tokens of [NaN, Infinity, -1, '5000']) {
+    await assert.rejects(runCouncil(kernel, silent, { question: 'q', seats: seats('a', 'b'), chair: { model: 'z' }, limits: { max_tokens } }), /max_tokens/);
+  }
+});
+
+async function serve(t, handler) {
+  const srv = http.createServer((req, res) => {
+    let b = '';
+    req.on('data', (d) => (b += d));
+    req.on('end', () => handler(req, res, b));
+  });
+  t.after(() => srv.close());
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return 'http://127.0.0.1:' + srv.address().port;
+}
+
+test('a key repeated by a server is hidden, and redirects are not followed', async (t) => {
+  let reached = 0;
+  const other = await serve(t, (req, res) => { reached++; res.end('{}'); });
+  const url = await serve(t, (req, res) => {
+    if (req.url.startsWith('/go')) { res.writeHead(307, { location: other }); return res.end(); }
+    res.statusCode = 401;
+    res.end('x'.repeat(280) + ' wrong key ' + req.headers.authorization);
+  });
+  const env = { K: 'plainkey-without-a-prefix' };
+  const tr = makeTransport({ env, providers: { p: { base_url: url, api_key_env: 'K' }, go: { base_url: url + '/go', api_key_env: 'K' } } });
+  const call = { system: 's', prompt: 'p', max_tokens: 10 };
+  await assert.rejects(tr('p:m', call), (e) => /401/.test(e.message) && !e.message.includes('plain'));
+  await assert.rejects(tr('go:m', call));
+  assert.equal(reached, 0);
+});
+
+test('ollama:auto reports the model that answered, and cut-off replies are marked', async (t) => {
+  const url = await serve(t, (req, res) => {
+    res.end(req.url === '/api/tags' ? '{"models":[{"name":"qwen:7b"}]}' : '{"choices":[{"finish_reason":"length","message":{"content":"half"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}');
+  });
+  const r = await makeTransport({ ollamaHost: url })('ollama:auto', { system: 's', prompt: 'p', max_tokens: 10 });
+  assert.equal(r.model, 'ollama:qwen:7b');
+  assert.equal(r.truncated, true);
 });

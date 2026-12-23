@@ -21,6 +21,10 @@ export interface Reply {
   input: number;
   output: number;
   local: boolean;
+  // The model that answered, if the spec was a stand-in such as ollama:auto.
+  model?: string;
+  // The provider stopped at its output limit.
+  truncated?: boolean;
 }
 
 export type Transport = (model: string, call: LlmCall, signal?: AbortSignal) => Promise<Reply>;
@@ -44,6 +48,8 @@ export interface CouncilOptions {
   options?: string[];
   limits?: { max_tokens?: number; agree_confidence?: number; clear_share?: number; mode?: 'fast' | 'auto' | 'thorough'; weights?: CriterionWeights };
   signal?: AbortSignal;
+  // Longest wait for one model call before its fallback is tried. Default 10 minutes.
+  timeoutMs?: number;
   onEvent?: (ev: any) => void;
   onUsage?: (model: string, input: number, output: number, kind: string) => void;
 }
@@ -65,26 +71,60 @@ export function preflightCouncil(kernel: Kernel, question: string, seats: (strin
   return kernel.call('preflight', { question, seats, mode: limits?.mode || 'auto', limits: limits || {} });
 }
 
-async function perform(call: LlmCall, transport: Transport, o: CouncilOptions): Promise<any> {
+const isCount = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
+
+// Runs one call with a deadline. The deadline holds even if the transport ignores its signal.
+async function withDeadline(transport: Transport, model: string, call: LlmCall, o: CouncilOptions): Promise<Reply> {
+  const ms = o.timeoutMs ?? 600000;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  o.signal?.addEventListener('abort', cancel, { once: true });
+  let timer: any;
+  try {
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { reject(new Error('no answer after ' + Math.round(ms / 1000) + ' s')); controller.abort(); }, ms);
+      controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+    return await Promise.race([transport(model, call, controller.signal), late]);
+  } finally {
+    clearTimeout(timer);
+    o.signal?.removeEventListener('abort', cancel);
+  }
+}
+
+async function perform(kernel: Kernel, call: LlmCall, transport: Transport, o: CouncilOptions): Promise<any> {
   const chain = [call.model, ...(call.fallbacks || [])];
   let last = '';
+  // A reply that cannot be used still costs its tokens.
+  let input = 0;
+  let output = 0;
   for (let i = 0; i < chain.length; i++) {
     if (o.signal?.aborted) return { id: call.id, error: 'aborted' };
     try {
-      const reply = await transport(chain[i], call, o.signal);
-      o.onUsage?.(chain[i], reply.input, reply.output, call.kind);
-      return { id: call.id, text: reply.text, model: chain[i], in: reply.input, out: reply.output };
+      const reply = await withDeadline(transport, chain[i], call, o);
+      const text = String(reply.text || '');
+      // Limits work from these numbers, so a reply that reports none is counted by estimate.
+      const usedIn = isCount(reply.input) ? reply.input : kernel.call('estimate', { text: call.system + call.prompt }).tokens;
+      const usedOut = isCount(reply.output) ? reply.output : kernel.call('estimate', { text }).tokens;
+      input += usedIn;
+      output += usedOut;
+      o.onUsage?.(chain[i], usedIn, usedOut, call.kind);
+      if (!text.trim()) throw new Error(chain[i] + ': empty reply');
+      return { id: call.id, text, model: reply.model || chain[i], in: input, out: output, truncated: reply.truncated === true };
     } catch (err: any) {
       last = String(err?.message || err);
-      if (i + 1 < chain.length) {
+      if (i + 1 < chain.length && !o.signal?.aborted) {
         o.onEvent?.({ type: 'fallback', seat: call.seat, from: chain[i], to: chain[i + 1], reason: last.slice(0, 120) });
       }
     }
   }
-  return { id: call.id, error: last };
+  return { id: call.id, error: last, in: input, out: output };
 }
 
 export async function runCouncil(kernel: Kernel, transport: Transport, o: CouncilOptions): Promise<any> {
+  const max = o.limits?.max_tokens;
+  // JSON turns NaN and Infinity into null, which the kernel would read as "no limit".
+  if (max !== undefined && !(Number.isFinite(max) && max >= 0)) throw new Error('limits.max_tokens must be a number from 0 (no limit) up');
   let step = kernel.call('council_step', {
     start: {
       question: o.question,
@@ -101,7 +141,9 @@ export async function runCouncil(kernel: Kernel, transport: Transport, o: Counci
     if (o.signal?.aborted) throw new Error('aborted');
     // Calls in a stage are independent, so they run at the same time. The stage takes as long as
     // its slowest model, not the sum of all of them.
-    const results = await Promise.all(step.calls.map((c: LlmCall) => perform(c, transport, o)));
+    const results = await Promise.all(step.calls.map((c: LlmCall) => perform(kernel, c, transport, o)));
+    // A cancelled run has no result, not a failed one.
+    if (o.signal?.aborted) throw new Error('aborted');
     step = kernel.call('council_step', { state: step.state, results });
   }
 }
