@@ -32,7 +32,8 @@ Do not scan the repo broadly; do not ask the user to re-explain.
 - Read files by line range around the target symbol; never re-read a file already in context
   unless it changed.
 - Command output: always trim (`| tail -n 40`, `grep -n`, `--quiet`). Never pull full logs or
-  full test output into context; extract the first error + its location.
+  full test output into context; extract the first error + its location. For a long log, pipe it through
+  `ctxflow compress`: repeats collapse, errors stay, and `ctxflow show <id>` has the original.
 - Once an error is fixed, never quote its log again; refer to it in one line.
 - Show the user diffs / changed functions only, not whole files.
 - One code file in focus at a time; state docs carry the rest.

@@ -2,8 +2,51 @@
 
 ## [Unreleased]
 
+Added
+
+- `ctxflow compress [TEXT] [-f FILE] [--json]` shortens text and stores the originals; `ctxflow expand --exact` gives the same bytes back. The JS host exports `compressText` and `restoreText`.
+- Council calls in the JS host have a deadline (`timeoutMs`, default 10 minutes), after which the fallback is tried. Replies carry `model` and `truncated`.
+- The shipped WebAssembly is tested against recorded results of the native build.
+
+Fixed: compression
+
+- Compression changed text it did not take out: CRLF became LF, trailing spaces and extra blank lines were lost, and a repeated short block became `[same as earlier block ...]`, which could not be restored. A fence line with `]` or a very long name broke its reference. Compression is now exactly reversible, and the kernel checks that on every call.
+- Text that already looked like a reference was expanded as one. It is now marked as literal (`[~#id ...]`).
+- Ids came from FNV-1a, for which anyone can make two texts with one id, and the archive kept the first. Ids are now the start of a SHA-256, checked when storing and reading; a changed file is not returned. Archives of earlier versions stay readable.
+- References are used only where they are shorter.
+- `expand` replaced invalid UTF-8 from stdin silently, and succeeded with incomplete output. Both are errors now.
+- Putting redacted values back failed for private keys at the end of a text, for values matched by two rules, and for text that contained a placeholder. Keys after `=` or `/`, as in `?key=...`, were not removed.
+- A summary with `13.1` counted as having kept `3.1`.
+
+Fixed: results that claimed too much
+
+- Empty and cut-off replies counted as answers: as agreement, as a final decision, as advice, or as the new PROGRESS.md. They are failures now, and still count as spent. `ctxflow ask` shows a cut-off answer with a warning.
+- "C" and "C++", or "< 10" and "> 10", counted as the same answer. So did answers outside the fixed options.
+- `ollama:auto` and the model it stands for counted as two independent models.
+- Failed reviewers were left out of the 75% rule, so one of three could decide. A missing score counted as 3, and a flaw reported as `true` or as a list was ignored.
+- `ctxflow council` exits with an error if no model answered (with `--json`, read `mode`).
+- If the summary model failed, `ctxflow ask` lost the answer that was already paid for.
+
+Fixed: limits
+
+- Negative, infinite or non-numeric limits meant "no limit". They are errors now. A run limit of 0 no longer lifts the daily limit, in the CLI and the app.
+- An untrusted project config could remove all limits with `council = 1`. It can also no longer change `agree_confidence`, `clear_share` or `error_repeat`.
+- Negative or huge usage numbers from a provider, a missing usage report, or a damaged byte in the ledger could hide spending.
+- A long question could exceed the advisor's brief cap, and a follow-up that failed hid the cost of the first call.
+- A question that alone exceeds the run limit is refused before any call.
+
+Security
+
+- Local council seats fell back to cloud models in the CLI. They no longer do.
+- Redirects are not followed, as `x-api-key` and `x-goog-api-key` went along. A key that a server repeats in an error is removed.
+- Quoted text could imitate the headings and speaker labels of a later prompt, and an attached file could close its fence.
+- `ctxflow show` and `expand` do not send control characters to a terminal.
+- The local server forbids framing, and its 20-second limit per request holds for silent clients.
+- The app says that remembered keys are stored unencrypted.
+
 Changed
 
+- `advise` fails, instead of printing the request, if the advisor asks for an original that is not stored.
 - The CLI's HTTPS client (every cloud provider call) offers the hybrid post-quantum key exchange X25519MLKEM768 (X25519 with ML-KEM-768, FIPS 203) first, then X25519, P-256 and P-384 for servers without it. Before, it used rustls with *ring*, which offers classical groups only, so recorded traffic could be decrypted by a future quantum computer. rustls now runs on aws-lc-rs; certificate checking against the Mozilla roots is unchanged. The release binary grows by about 0.6 MB.
 
 ## [0.4.1] - 2026-11-21
