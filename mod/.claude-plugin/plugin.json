@@ -1,1 +1,1 @@
-{"name": "ctxflow", "version": "0.4.1", "description": "Status line for ctxflow, and a stronger model consulted only at gated checkpoints.", "author": {"name": "omakasekim", "url": "https://github.com/omakasekim"}}
+{"name": "ctxflow", "version": "0.5.0", "description": "Status line for ctxflow, and a stronger model consulted only at gated checkpoints.", "author": {"name": "omakasekim", "url": "https://github.com/omakasekim"}}

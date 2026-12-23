@@ -1,6 +1,6 @@
 [package]
 name = "ctxflow-kernel"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 description = "Sans-IO decision kernel for ctxflow: compression, gating, council protocol."
 license = "MIT"
