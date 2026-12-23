@@ -237,10 +237,10 @@ fn redaction_is_reversible_for_any_text() {
         "a.b@example.com",
         "4111 1111 1111 1111",
         "010-1234-5678",
-        "https://u:p4ssw0rd@h/x",
+        "https://u:p4ssw0rd@h/x", // repo-guard: allow fake test secrets
         "?key=",
         "/",
-        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----", // repo-guard: allow fake test secrets
         "MIIE",
         "-----END PRIVATE KEY-----",
         "\r\n",
