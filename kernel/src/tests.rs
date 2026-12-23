@@ -900,3 +900,25 @@ fn extreme_weights_keep_scores_finite() {
     }
     assert_eq!(d.get("state").get("matrix").arr()[0].get("model").s(), "a");
 }
+
+#[test]
+fn ids_are_the_start_of_sha256() {
+    // Expected values from another implementation (Python hashlib), around every padding boundary.
+    for (n, want) in [
+        (0, "e3b0c44298fc"),
+        (55, "9f4390f8d30c"),
+        (56, "b35439a4ac6f"),
+        (63, "7d3e74a05d7d"),
+        (64, "ffe054fe7ae0"),
+        (65, "635361c48bb9"),
+        (119, "31eba51c313a"),
+        (120, "2f3d335432c7"),
+        (1_000_000, "cdc76e5c9914"),
+    ] {
+        assert_eq!(content_id(&"a".repeat(n)), want, "{n} bytes");
+    }
+    assert_eq!(content_id("abc"), "ba7816bf8f01");
+    assert_eq!(content_id("한글"), "bd87f9bb68b6");
+    assert!(id_matches("ba7816bf8f01", "abc") && !id_matches("ba7816bf8f01", "abd"));
+    assert!(id_matches(&hash_id("abc"), "abc"), "archives of earlier versions stay readable");
+}

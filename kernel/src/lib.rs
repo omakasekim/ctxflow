@@ -113,7 +113,8 @@ mod abi {
                 *addr_of_mut!(NEXT) = start;
             }
             let at = (*addr_of_mut!(NEXT) + l.align() - 1) & !(l.align() - 1);
-            let end = at + l.size();
+            // Near 4 GB the end would wrap around and hand out memory that is in use.
+            let Some(end) = at.checked_add(l.size()) else { return core::ptr::null_mut() };
             let have = core::arch::wasm32::memory_size(0) * PAGE;
             if end > have {
                 let want = (end - have).div_ceil(PAGE);
@@ -129,7 +130,7 @@ mod abi {
         unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
             // Growing strings are the common case; extend in place when this was the last block.
             if p as usize == *addr_of_mut!(LAST) && new >= l.size() {
-                let end = p as usize + new;
+                let Some(end) = (p as usize).checked_add(new) else { return core::ptr::null_mut() };
                 let have = core::arch::wasm32::memory_size(0) * PAGE;
                 if end > have && core::arch::wasm32::memory_grow(0, (end - have).div_ceil(PAGE)) == usize::MAX {
                     return core::ptr::null_mut();

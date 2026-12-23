@@ -1,7 +1,7 @@
 //! Council protocol as a sans-IO state machine. The host only performs the calls it is handed:
 //! start -> independent answers -> (agreement stops here) -> anonymous peer scoring -> matrix
 //! -> (clear winner stops here) -> one model resolves the disagreement.
-use crate::compress::{compress, estimate, hash_id, redact, sanitize};
+use crate::compress::{compress_for_reading, estimate, hash_id, redact, sanitize};
 use crate::json::{obj, parse_loose, st, V};
 use crate::prompt;
 use alloc::{
@@ -33,27 +33,89 @@ fn clean_line(s: &str, n: usize) -> String {
     clip(&t.split_whitespace().collect::<Vec<_>>().join(" "), n)
 }
 
+/// A stance in a form that can be compared: case, spacing, quotes and sentence punctuation do not
+/// matter. Symbols do, as "C" and "C++", "-5" and "5" or "< 10" and "> 10" are different answers.
 fn stance_norm(s: &str) -> String {
+    let (clean, _) = sanitize(s);
+    let c: Vec<char> = clean.to_lowercase().chars().collect();
+    let alnum = |i: Option<usize>| i.and_then(|i| c.get(i)).is_some_and(|x| x.is_alphanumeric());
     let mut o = String::new();
-    for w in s.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
-        if !w.is_empty() {
-            if !o.is_empty() {
-                o.push(' ');
-            }
-            o.push_str(w);
+    let mut gap = false;
+    for (i, &x) in c.iter().enumerate() {
+        let (before, after) = (alnum(i.checked_sub(1)), alnum(Some(i + 1)));
+        let separates = match x {
+            '-' => before || !after,
+            '.' => !after,
+            '_' | '"' | '\'' | '`' | '*' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' | '\u{3002}' => true,
+            _ => x.is_whitespace(),
+        };
+        if separates {
+            gap = true;
+            continue;
         }
+        if gap && !o.is_empty() {
+            o.push(' ');
+        }
+        gap = false;
+        o.push(x);
     }
     o
+}
+
+/// A token count from a provider. Not a number, negative or absurd counts as 0 or as the cap, so a
+/// reply cannot lower the total or make it unreadable.
+fn tokens(v: &V) -> f64 {
+    let n = v.n(0.0);
+    if n.is_nan() {
+        0.0
+    } else {
+        n.clamp(0.0, 1e12)
+    }
+}
+
+/// A threshold in (0, max], or its default.
+fn threshold(v: &V, default: f64, max: f64) -> f64 {
+    let n = v.n(default);
+    if n > 0.0 && n <= max {
+        n
+    } else {
+        default
+    }
+}
+
+/// The run's token limit, 0 for none. A limit that is there but is not a number from 0 up must not
+/// be read as "no limit".
+fn run_limit(limits: &V) -> Result<f64, V> {
+    match limits.get("max_tokens") {
+        V::Null => Ok(0.0),
+        V::Num(n) if n.is_finite() && *n >= 0.0 => Ok(*n),
+        _ => Err(refuse("limits.max_tokens must be a number from 0 (no limit) up")),
+    }
+}
+
+fn refuse(why: &str) -> V {
+    obj(vec![("error", st(why)), ("done", V::Bool(true))])
+}
+
+/// The text of a result, if the call worked and there is something to read in it.
+fn usable(r: &V) -> Option<&str> {
+    let text = r.get("text").s();
+    (r.get("error") == &V::Null && !clean_line(text, 1).is_empty()).then_some(text)
+}
+
+fn cut_off(r: &V) -> bool {
+    r.get("truncated").b()
 }
 
 fn parse_card(text: &str) -> V {
     let list = |v: &V, n: usize| -> V { V::Arr(v.arr().iter().take(n).map(|x| st(&clean_line(x.s(), 240))).filter(|x| !x.s().is_empty()).collect()) };
     if let Some(j) = parse_loose(text) {
         if !j.get("answer").s().is_empty() {
+            let confidence = j.get("confidence").n(50.0);
             return obj(vec![
                 ("stance", st(&stance_norm(j.get("stance").s()))),
                 ("answer", st(&clean_line(j.get("answer").s(), 600))),
-                ("confidence", V::Num(j.get("confidence").n(50.0).clamp(0.0, 100.0))),
+                ("confidence", V::Num(if confidence.is_finite() { confidence.clamp(0.0, 100.0) } else { 50.0 })),
                 ("reasons", list(j.get("reasons"), 3)),
                 ("risks", list(j.get("risks"), 2)),
                 ("would_change", st(&clean_line(j.get("would_change").s(), 240))),
@@ -71,6 +133,19 @@ fn parse_card(text: &str) -> V {
         ("would_change", st("")),
         ("valid", V::Bool(false)),
     ])
+}
+
+/// A reported flaw as one line. Models also write `true` or a list, and that is a report too.
+fn flaw_text(v: &V) -> Option<String> {
+    let text = match v {
+        V::Null | V::Bool(false) => return None,
+        V::Str(s) => clean_line(s, 160),
+        V::Arr(a) if a.is_empty() => return None,
+        V::Obj(o) if o.is_empty() => return None,
+        V::Bool(true) => String::from("reported without a reason"),
+        other => clean_line(&other.dump(), 160),
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 fn card_text(c: &V, label: &str) -> String {
@@ -197,7 +272,7 @@ pub fn preflight(i: &V) -> V {
     let raw_q = if !i.get("question").s().is_empty() { i.get("question").s() } else { i.get("text").s() };
     let (clean_q, hidden_removed) = sanitize(raw_q);
     let (_, rmap) = redact(&clean_q);
-    let comp = compress(&clean_q, 12, 4);
+    let comp = compress_for_reading(&clean_q, 12, 4);
     let mode = match i.get("mode").s() {
         "fast" => "fast",
         "thorough" => "thorough",
@@ -280,17 +355,26 @@ pub fn step(i: &V) -> V {
         let (clean_q, _) = sanitize(s.get("question").s());
         let question = clean_q.as_str();
         if seats.len() < 2 {
-            return obj(vec![("error", st("a council needs at least 2 seats")), ("done", V::Bool(true))]);
+            return refuse("a council needs at least 2 seats");
         }
         if seats.len() > MAX_SEATS {
-            return obj(vec![("error", st("a council supports at most 26 seats")), ("done", V::Bool(true))]);
+            return refuse("a council supports at most 26 seats");
         }
         let wc = worst_case(question, seats.len());
-        let budget = s.get("limits").get("max_tokens").n(0.0);
+        let budget = match run_limit(s.get("limits")) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        // The first stage always runs, but not when the question alone is over the limit.
+        let asked = estimate(question) * seats.len();
+        if budget > 0.0 && asked as f64 > budget {
+            return refuse(&format!("the question alone takes about {asked} tokens for {} seats, over the limit of {budget}", seats.len()));
+        }
+        let short = compress_for_reading(question, 12, 4);
         state = s.clone();
         state.set("question", st(question));
         state.set("worst_case", V::Num(wc as f64));
-        state.set("question_short", st(&compress(question, 12, 4).text));
+        state.set("question_short", st(&short.text));
         state.set("used", obj(vec![("in", V::Num(0.0)), ("out", V::Num(0.0))]));
         state.set("cards", V::Arr(vec![]));
         state.set("matrix", V::Arr(vec![]));
@@ -324,19 +408,23 @@ pub fn step(i: &V) -> V {
                 "card",
             ));
         }
-        return obj(vec![("state", state), ("calls", V::Arr(calls)), ("events", V::Arr(events)), ("done", V::Bool(false))]);
+        // `stubs` are the originals behind references in the question that reviewers read.
+        return obj(vec![("state", state), ("calls", V::Arr(calls)), ("events", V::Arr(events)), ("done", V::Bool(false)), ("stubs", V::Arr(short.stubs))]);
     }
 
     state = i.get("state").clone();
     let results = i.get("results").arr();
     let korean = lang_line(state.get("question").s()).contains("Korean");
-    let (mut ui, mut uo) = (state.get("used").get("in").n(0.0), state.get("used").get("out").n(0.0));
+    let (mut ui, mut uo) = (tokens(state.get("used").get("in")), tokens(state.get("used").get("out")));
     for r in results {
-        ui += r.get("in").n(0.0);
-        uo += r.get("out").n(0.0);
+        ui += tokens(r.get("in"));
+        uo += tokens(r.get("out"));
     }
     state.set("used", obj(vec![("in", V::Num(ui)), ("out", V::Num(uo))]));
-    let budget = state.get("limits").get("max_tokens").n(0.0);
+    let budget = match run_limit(state.get("limits")) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     let fits = |next: f64| budget <= 0.0 || ui + uo + next <= budget;
     let find = |id: &str| results.iter().find(|r| r.get("id").s() == id);
     let stage = state.get("stage").n(0.0) as i32;
@@ -348,9 +436,12 @@ pub fn step(i: &V) -> V {
         for (k, seat) in seats.iter().enumerate() {
             let n = (k + 1) as f64;
             let r = find(&format!("s{k}"));
-            match r.filter(|r| r.get("error") == &V::Null && !r.get("text").s().is_empty()) {
-                Some(r) => {
-                    let mut c = parse_card(r.get("text").s());
+            let card = r.and_then(|r| usable(r).map(|text| (r, parse_card(text)))).filter(|(_, c)| !c.get("answer").s().is_empty());
+            match card {
+                Some((r, mut c)) => {
+                    if cut_off(r) {
+                        c.set("valid", V::Bool(false));
+                    }
                     let model = if r.get("model").s().is_empty() { seat.get("model").s() } else { r.get("model").s() };
                     c.set("model", st(model));
                     c.set("seat", V::Num(n));
@@ -360,7 +451,11 @@ pub fn step(i: &V) -> V {
                     cards.push(c);
                 }
                 None => {
-                    let e = r.map_or("no result", |r| r.get("error").s());
+                    let e = match r.map(|r| r.get("error").s()) {
+                        None => "no result",
+                        Some("") => "the reply was empty",
+                        Some(e) => e,
+                    };
                     events.push(ev(vec![("type", st("seat_error")), ("seat", V::Num(n)), ("error", st(&clip(e, 200)))]));
                     events.push(ev(vec![("type", st("chunk")), ("seat", V::Num(n)), ("text", st(&format!("This model did not answer: {}", clip(e, 200))))]));
                 }
@@ -373,7 +468,9 @@ pub fn step(i: &V) -> V {
         }
         let mut best = 0;
         for (k, c) in cards.iter().enumerate() {
-            if c.get("confidence").n(0.0) > cards[best].get("confidence").n(0.0) {
+            // An answer in the asked form states its confidence. For the others it is a placeholder.
+            let rank = |c: &V| (c.get("valid").b(), c.get("confidence").n(0.0));
+            if rank(c) > rank(&cards[best]) {
                 best = k;
             }
         }
@@ -390,8 +487,10 @@ pub fn step(i: &V) -> V {
             return obj(vec![("state", state), ("calls", V::Arr(calls)), ("events", V::Arr(events)), ("done", V::Bool(true)), ("result", res)]);
         }
         let first = cards[0].get("stance").s();
-        let min_conf = state.get("limits").get("agree_confidence").n(70.0);
-        let agreed = cards.iter().all(|c| c.get("valid").b() && !first.is_empty() && c.get("stance").s() == first && c.get("confidence").n(0.0) >= min_conf);
+        let min_conf = threshold(state.get("limits").get("agree_confidence"), 70.0, 100.0);
+        let options = state.get("options").arr();
+        let offered = options.is_empty() || options.iter().any(|o| stance_norm(o.s()) == first);
+        let agreed = offered && cards.iter().all(|c| c.get("valid").b() && !first.is_empty() && c.get("stance").s() == first && c.get("confidence").n(0.0) >= min_conf);
         // Copies of one model agreeing is not independent evidence, so it does not stop the run.
         if mode != "thorough" && agreed && distinct_models(&cards) >= 2 && cards.len() == seats.len() {
             events.push(ev(vec![("type", st("stage")), ("stage", V::Num(2.0)), ("title", st("Scoring skipped")), ("model", st("none"))]));
@@ -410,8 +509,10 @@ pub fn step(i: &V) -> V {
             let res = finish(&mut state, &mut events, "agreed", &card_md(&cards[best], korean), "");
             return obj(vec![("state", state), ("calls", V::Arr(calls)), ("events", V::Arr(events)), ("done", V::Bool(true)), ("result", res)]);
         }
-        let n1 = cards.len() - 1;
-        let est = cards.len() as f64 * (((estimate(&qs) + estimate(&prompt(1))) + n1 * 160) as f64 + REVIEW_TOKENS);
+        // Each reviewer reads every answer but its own.
+        let sizes: Vec<usize> = cards.iter().map(|c| estimate(&card_text(c, "A"))).collect();
+        let base = estimate(&qs) + estimate(&prompt(1)) + 20;
+        let est = cards.len() as f64 * (base as f64 + REVIEW_TOKENS) + ((cards.len() - 1) * sizes.iter().sum::<usize>()) as f64;
         if !fits(est) {
             let res = finish(&mut state, &mut events, "budget", &card_md(&cards[best], korean), "Token limit reached before scoring. This is the most confident answer and it was not cross-checked.");
             return obj(vec![("state", state), ("calls", V::Arr(calls)), ("events", V::Arr(events)), ("done", V::Bool(true)), ("result", res)]);
@@ -468,17 +569,19 @@ pub fn step(i: &V) -> V {
         let mut pair_wins = vec![0u32; n * n];
         let mut complete = 0usize;
         let mut fatal: Vec<Vec<String>> = vec![Vec::new(); n];
-        let safe_score = |v: &V| {
-            let x = v.n(3.0);
-            if x.is_finite() {
-                x.clamp(1.0, 5.0)
-            } else {
-                3.0
-            }
+        // A score is a number, or a number in quotes. Anything else was not given.
+        let score = |v: &V| -> Option<f64> {
+            let x = match v {
+                V::Num(x) => *x,
+                V::Str(s) => s.trim().parse().ok()?,
+                _ => return None,
+            };
+            x.is_finite().then(|| x.clamp(1.0, 5.0))
         };
         for r in 0..n {
             let Some(res) = find(&format!("r{r}")) else { continue };
-            let Some(j) = parse_loose(res.get("text").s()) else { continue };
+            // A failed or cut-off review has no vote.
+            let Some(j) = usable(res).filter(|_| !cut_off(res)).and_then(parse_loose) else { continue };
             let map = state.get("maps").arr().get(r).map_or(&[][..], |m| m.arr());
             let mut totals: Vec<(usize, f64)> = Vec::new();
             let mut seen_ci: Vec<usize> = Vec::new();
@@ -491,14 +594,14 @@ pub fn step(i: &V) -> V {
                 if ci >= n || seen_ci.contains(&ci) {
                     continue;
                 }
-                let s = j.get("scores").get(m.get("label").s());
-                if !matches!(s, V::Obj(_)) {
-                    continue;
-                }
                 seen_ci.push(ci);
-                let ev_v = safe_score(s.get("evidence"));
-                let ri_v = safe_score(s.get("risk"));
-                let fe_v = safe_score(s.get("feasibility"));
+                if let Some(flaw) = flaw_text(j.get("fatal").get(m.get("label").s())) {
+                    fatal[ci].push(flaw);
+                }
+                let s = j.get("scores").get(m.get("label").s());
+                let (Some(ev_v), Some(ri_v), Some(fe_v)) = (score(s.get("evidence")), score(s.get("risk")), score(s.get("feasibility"))) else {
+                    continue;
+                };
                 let w_score = (we * ev_v + wr * ri_v + wf * fe_v) / w_sum;
                 ev_s[ci] += ev_v;
                 risk[ci] += ri_v;
@@ -512,10 +615,6 @@ pub fn step(i: &V) -> V {
                 }
                 votes[ci] += 1.0;
                 totals.push((ci, w_score));
-                let f = j.get("fatal").get(m.get("label").s()).s();
-                if !f.is_empty() {
-                    fatal[ci].push(clean_line(f, 160));
-                }
             }
             if totals.is_empty() {
                 continue;
@@ -634,8 +733,9 @@ pub fn step(i: &V) -> V {
             ]));
         }
         let top = rows[0].0;
-        // Share of the reviewers who saw the top answer and ranked it strictly first.
-        let share = if saw[top] > 0.0 { firsts[top] / saw[top] } else { 0.0 };
+        // Share of the reviewers who were shown the top answer and ranked it strictly first. One
+        // that failed was asked too, so it counts against a clear winner.
+        let share = if n >= 2 { firsts[top] / (n - 1) as f64 } else { 0.0 };
         state.set("matrix", V::Arr(matrix));
         state.set("share", V::Num(share));
         state.set("complete_reviewers", V::Num(complete as f64));
@@ -650,7 +750,7 @@ pub fn step(i: &V) -> V {
         events.push(ev(vec![("type", st("chunk")), ("seat", V::Num(5.0)), ("text", st(&md))]));
         events.push(ev(vec![("type", st("stage_end")), ("stage", V::Num(2.0)), ("content", st(&md))]));
         let chair = state.get("chair").get("model").s().to_string();
-        let need = state.get("limits").get("clear_share").n(0.75);
+        let need = threshold(state.get("limits").get("clear_share"), 0.75, 1.0);
         events.push(ev(vec![("type", st("stage")), ("stage", V::Num(3.0)), ("title", st("Decision")), ("seat", V::Num(5.0)), ("model", st(&chair))]));
         if state.get("limits").get("mode").s() != "thorough" && complete >= 2 && share >= need && fatal[top].is_empty() {
             let res = finish(&mut state, &mut events, "ranked", &card_md(&cards[top], korean), "");
@@ -666,7 +766,11 @@ pub fn step(i: &V) -> V {
             material += &format!("\nREPORTED FLAWS:\n- {}\n", flaws.join("\n- "));
         }
         let est = (estimate(&material) + estimate(&prompt(2))) as f64 + CHAIR_TOKENS;
-        if !fits(est) || chair.is_empty() {
+        if chair.is_empty() {
+            let res = finish(&mut state, &mut events, "chair_failed", &card_md(&cards[top], korean), "No final model is set. This is the top-scored answer and the disagreement was not resolved.");
+            return obj(vec![("state", state), ("calls", V::Arr(calls)), ("events", V::Arr(events)), ("done", V::Bool(true)), ("result", res)]);
+        }
+        if !fits(est) {
             let res = finish(
                 &mut state,
                 &mut events,
@@ -686,13 +790,17 @@ pub fn step(i: &V) -> V {
     // stage 3
     let top = state.get("top").n(0.0) as usize;
     let top_card = state.get("cards").arr().get(top).map(|c| card_md(c, korean)).unwrap_or_default();
-    let res = match find("chair").filter(|r| r.get("error") == &V::Null && !r.get("text").s().is_empty()) {
-        Some(r) => {
-            let (t, _) = sanitize(r.get("text").s());
+    let reply = find("chair");
+    let res = match reply.filter(|r| !cut_off(r)).and_then(usable) {
+        Some(text) => {
+            let (t, _) = sanitize(text);
             events.push(ev(vec![("type", st("chunk")), ("seat", V::Num(5.0)), ("text", st(&t))]));
             finish(&mut state, &mut events, "resolved", &t, "")
         }
-        None => finish(&mut state, &mut events, "chair_failed", &top_card, "The final model failed. This is the top-scored answer and the disagreement was not resolved."),
+        None => {
+            let why = if reply.is_some_and(cut_off) { "The final model's answer was cut off" } else { "The final model failed" };
+            finish(&mut state, &mut events, "chair_failed", &top_card, &format!("{why}. This is the top-scored answer and the disagreement was not resolved."))
+        }
     };
     obj(vec![("state", state), ("calls", V::Arr(calls)), ("events", V::Arr(events)), ("done", V::Bool(true)), ("result", res)])
 }

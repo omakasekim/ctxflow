@@ -2,7 +2,7 @@
 //! Anything removed from a prompt is returned as a stub with its original bytes, so the host can
 //! store it by id and restore it exactly. Identifiers are pinned so an LLM summary cannot drop them.
 use crate::json::{obj, st, V};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use alloc::{
     format,
     string::{String, ToString},
@@ -10,6 +10,8 @@ use alloc::{
     vec::Vec,
 };
 
+/// An estimate, not a tokenizer: four characters per token, or one and a half for Korean, Japanese
+/// and Chinese. Every token count the kernel reports is made with it.
 pub fn estimate(t: &str) -> usize {
     if t.is_empty() {
         return 0;
@@ -52,6 +54,67 @@ pub fn sanitize(t: &str) -> (String, usize) {
     (out, removed)
 }
 
+/// SHA-256 (FIPS 180-4), written out because the kernel has no dependencies.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut block = |b: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for (x, c) in w.iter_mut().zip(b.as_chunks::<4>().0) {
+            *x = u32::from_be_bytes(*c);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let t2 = s0.wrapping_add((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+        }
+        for (a, b) in h.iter_mut().zip(v) {
+            *a = a.wrapping_add(b);
+        }
+    };
+    let (full, rest) = data.as_chunks::<64>();
+    full.iter().for_each(&mut block);
+    let mut tail = rest.to_vec();
+    tail.push(0x80);
+    while tail.len() % 64 != 56 {
+        tail.push(0);
+    }
+    tail.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+    tail.as_chunks::<64>().0.iter().for_each(&mut block);
+    let mut out = [0u8; 32];
+    for (o, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *o = x.to_be_bytes();
+    }
+    out
+}
+
+/// The id of a stored original: the first 48 bits of its SHA-256. Short enough to be cheap in a
+/// prompt. A host checks it when storing and when reading (`id_matches`), so a reference gives the
+/// text it was made from or nothing.
+pub fn content_id(t: &str) -> String {
+    sha256(t.as_bytes())[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `body` is the original that `id` names. Archives written before 0.5 used `hash_id`.
+pub fn id_matches(id: &str, body: &str) -> bool {
+    id == content_id(body) || id == hash_id(body)
+}
+
+/// FNV-1a. For signatures and ordering only: anyone can compute two texts with the same value.
 pub fn hash_id(t: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in t.bytes() {
@@ -154,54 +217,105 @@ pub struct Out {
     pub stubs: Vec<V>,
 }
 
-fn stub(body: &str, kind: &str, stubs: &mut Vec<V>, ids: &mut BTreeSet<String>) -> String {
-    let id = hash_id(body);
-    if ids.insert(id.clone()) {
-        stubs.push(obj(vec![("id", st(&id)), ("kind", st(kind)), ("body", st(body))]));
-    }
-    id
+/// Originals taken out of one text, by id.
+#[derive(Default)]
+struct Stubs {
+    list: Vec<V>,
+    ids: BTreeMap<String, usize>,
 }
 
+impl Stubs {
+    /// Stores an original and returns its id, or None if another original already has that id.
+    /// The caller then leaves the text as it is.
+    fn add(&mut self, body: &str, kind: &str) -> Option<String> {
+        let id = content_id(body);
+        if let Some(&at) = self.ids.get(&id) {
+            return (self.list[at].get("body").s() == body).then_some(id);
+        }
+        self.ids.insert(id.clone(), self.list.len());
+        self.list.push(obj(vec![("id", st(&id)), ("kind", st(kind)), ("body", st(body))]));
+        Some(id)
+    }
+}
+
+/// The language named on a fence, reduced to what cannot end or stretch a reference.
+fn fence_lang(line: &str) -> String {
+    let info = line.trim_start().trim_start_matches('`').trim_start();
+    info.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_' | '.' | '#')).take(24).collect()
+}
+
+/// Replaces long code, long logs, repeated blocks and long runs of blank lines with references.
+/// Everything else stays as it is, line endings and trailing spaces included, so
+/// `expand(compress(t), stubs, depth 1)` is `t` again for every `t`. Text that already looks like a
+/// reference is marked as literal (`[~#id ...]`) and unmarked by `expand`.
 pub fn compress(input: &str, code_max: usize, log_max: usize) -> Out {
-    let text = input.replace("\r\n", "\n");
-    let lines: Vec<&str> = text.split('\n').collect();
+    let c = compress_with(input, code_max, log_max, true);
+    // The promise is checked, not assumed. Texts past the expansion limit stay uncompressed too.
+    let archive = V::Obj(c.stubs.iter().map(|s| (s.get("id").s().to_string(), s.get("body").clone())).collect());
+    let back = expand(&c.text, &archive, &[], 1);
+    if back.truncated || back.text != input {
+        return Out { text: escape_refs(input), stubs: Vec::new() };
+    }
+    c
+}
+
+/// Like `compress`, for text that is only read and never expanded: references already in it stay
+/// as they are, so the reader sees one kind of reference.
+pub fn compress_for_reading(input: &str, code_max: usize, log_max: usize) -> Out {
+    compress_with(input, code_max, log_max, false)
+}
+
+fn compress_with(input: &str, code_max: usize, log_max: usize, literal: bool) -> Out {
+    let lines: Vec<&str> = input.split('\n').collect();
+    // Where each line starts, so a block is a slice of the input and never rebuilt.
+    let mut starts = Vec::with_capacity(lines.len());
+    let mut at = 0;
+    for l in &lines {
+        starts.push(at);
+        at += l.len() + 1;
+    }
+    let slice = |from: usize, last: usize| &input[starts[from]..starts[last] + lines[last].len()];
+    let keep = |t: &str| if literal { escape_refs(t) } else { t.to_string() };
     let mut out: Vec<String> = Vec::new();
-    let mut stubs = Vec::new();
-    let mut ids = BTreeSet::new();
+    let mut stubs = Stubs::default();
     // Indexed, so a hostile input with many blocks or log lines stays linear-logarithmic.
-    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen: BTreeMap<&str, bool> = BTreeMap::new();
     let mut i = 0;
-    let mut blanks = 0;
     while i < lines.len() {
         let l = lines[i];
         if l.trim_start().starts_with("```") {
-            let lang = l.trim_start().trim_start_matches('`').trim().to_string();
             let mut j = i + 1;
             while j < lines.len() && !lines[j].trim_start().starts_with("```") {
                 j += 1;
             }
             let end = j.min(lines.len() - 1);
             let n = j - i - 1;
-            let raw = lines[i..=end].join("\n");
-            let key = hash_id(&raw);
-            if let Some(first) = seen.get(&key) {
-                out.push(format!("[same as {first}]"));
-            } else if n > code_max {
-                let id = stub(&raw, "code", &mut stubs, &mut ids);
-                let d = defs(&lines[i + 1..j]);
-                let kind = if lang.is_empty() { String::from("code") } else { format!("code:{lang}") };
-                let tail = if d.is_empty() { String::new() } else { format!("; defs: {}", d.join(", ")) };
-                out.push(format!("[#{id} {kind} {n} lines{tail}]"));
-                seen.insert(key, format!("#{id}"));
-            } else {
-                out.push(raw.clone());
-                if n >= 3 {
-                    let h = hash_id(&raw);
-                    seen.insert(key, format!("earlier block {}", &h[..6]));
+            let raw = slice(i, end);
+            let mut short = None;
+            match seen.get(raw) {
+                Some(&stored) => {
+                    let id = content_id(raw);
+                    let marker = if stored { format!("[same as #{id}]") } else { format!("[same as #{id}, shown above]") };
+                    if estimate(&marker) < estimate(raw) && stubs.add(raw, "code").is_some() {
+                        short = Some(marker);
+                    }
+                }
+                None => {
+                    if n > code_max {
+                        let lang = fence_lang(l);
+                        let d = defs(&lines[i + 1..j]);
+                        let kind = if lang.is_empty() { String::from("code") } else { format!("code:{lang}") };
+                        let tail = if d.is_empty() { String::new() } else { format!("; defs: {}", d.join(", ")) };
+                        let marker = format!("[#{} {kind} {n} lines{tail}]", content_id(raw));
+                        if estimate(&marker) < estimate(raw) && stubs.add(raw, "code").is_some() {
+                            short = Some(marker);
+                        }
+                    }
+                    seen.insert(raw, short.is_some());
                 }
             }
+            out.push(short.unwrap_or_else(|| keep(raw)));
             i = end + 1;
-            blanks = 0;
             continue;
         }
         if is_log(l) {
@@ -209,58 +323,86 @@ pub fn compress(input: &str, code_max: usize, log_max: usize) -> Out {
             while j < lines.len() && is_log(lines[j]) && !lines[j].trim_start().starts_with("```") {
                 j += 1;
             }
-            let run = &lines[i..j];
-            if run.len() > log_max {
-                // Collapse repeats first. Lines that differ only in numbers are the same event.
-                let mut uniq: Vec<(String, &str, usize)> = Vec::new();
-                let mut index: BTreeMap<String, usize> = BTreeMap::new();
-                for r in run {
-                    let n = normalize(r);
-                    match index.get(&n) {
-                        Some(&i) => uniq[i].2 += 1,
-                        None => {
-                            index.insert(n.clone(), uniq.len());
-                            uniq.push((n, r, 1));
-                        }
-                    }
-                }
-                let id = stub(&run.join("\n"), "log", &mut stubs, &mut ids);
-                out.push(format!("[#{id} log {} lines, {} distinct]", run.len(), uniq.len()));
-                let keep: Vec<&(String, &str, usize)> = if uniq.len() <= log_max {
-                    uniq.iter().collect()
-                } else {
-                    let mut k: Vec<&(String, &str, usize)> = vec![&uniq[0]];
-                    for u in uniq.iter().skip(1).filter(|u| is_error(u.1)).take(log_max.saturating_sub(2)) {
-                        k.push(u);
-                    }
-                    let last = &uniq[uniq.len() - 1];
-                    if !k.iter().any(|x| x.0 == last.0) {
-                        k.push(last);
-                    }
-                    k
-                };
-                for u in keep {
-                    out.push(if u.2 > 1 { format!("{} (x{})", u.1, u.2) } else { u.1.to_string() });
-                }
-            } else {
-                out.extend(run.iter().map(|r| r.trim_end().to_string()));
-            }
+            let raw = slice(i, j - 1);
+            let short = if j - i > log_max { compress_log(&lines[i..j], raw, log_max, &keep, &mut stubs) } else { None };
+            out.push(short.unwrap_or_else(|| keep(raw)));
             i = j;
-            blanks = 0;
             continue;
         }
         if l.trim().is_empty() {
-            blanks += 1;
-            if blanks < 2 {
-                out.push(String::new());
+            let mut j = i;
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1;
             }
-        } else {
-            blanks = 0;
-            out.push(l.trim_end().to_string());
+            let raw = slice(i, j - 1);
+            let marker = format!("[#{} blank {} lines]", content_id(raw), j - i);
+            let shorter = estimate(&marker) < estimate(raw) && stubs.add(raw, "blank").is_some();
+            out.push(if shorter { marker } else { raw.to_string() });
+            i = j;
+            continue;
         }
+        out.push(keep(l));
         i += 1;
     }
-    Out { text: out.join("\n"), stubs }
+    Out { text: out.join("\n"), stubs: stubs.list }
+}
+
+/// A run of log lines as a reference, followed by one sample of each kind of line, or of the first,
+/// the errors and the last if there are too many. None if that would not be shorter.
+fn compress_log(run: &[&str], raw: &str, log_max: usize, keep: &dyn Fn(&str) -> String, stubs: &mut Stubs) -> Option<String> {
+    // Collapse repeats first. Lines that differ only in numbers are the same event.
+    let mut uniq: Vec<(&str, usize)> = Vec::new();
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    for r in run {
+        match index.entry(normalize(r)) {
+            Entry::Occupied(e) => uniq[*e.get()].1 += 1,
+            Entry::Vacant(e) => {
+                e.insert(uniq.len());
+                uniq.push((r, 1));
+            }
+        }
+    }
+    let last = uniq.len() - 1;
+    let picked: Vec<usize> = if uniq.len() <= log_max {
+        (0..uniq.len()).collect()
+    } else {
+        let mut k: Vec<usize> = vec![0];
+        k.extend((1..uniq.len()).filter(|u| is_error(uniq[*u].0)).take(log_max.saturating_sub(2)));
+        if !k.contains(&last) {
+            k.push(last);
+        }
+        k
+    };
+    let mut text = format!("[#{} log {} lines, {} distinct]", content_id(raw), run.len(), uniq.len());
+    for u in picked {
+        let (line, count) = uniq[u];
+        text.push('\n');
+        text += &keep(line.trim_end_matches('\r'));
+        if count > 1 {
+            text += &format!(" (x{count})");
+        }
+    }
+    (estimate(&text) < estimate(raw) && stubs.add(raw, "log").is_some()).then_some(text)
+}
+
+/// Text from a file, a log or a model placed inside a prompt. A line that looks like one of the
+/// prompt's own headings (`=== NAME ===`) or speaker labels gets a backslash in front, so quoted
+/// text cannot open a section or speak as the user.
+pub fn quote_headings(t: &str) -> String {
+    let mut o = String::with_capacity(t.len());
+    for line in t.split_inclusive('\n') {
+        let s = line.trim();
+        let heading = s.len() > 6 && s.starts_with("===") && s.ends_with("===") && s.bytes().any(|b| b != b'=');
+        if heading || s.starts_with("[user]") || s.starts_with("[assistant") {
+            let indent = line.len() - line.trim_start().len();
+            o.push_str(&line[..indent]);
+            o.push('\\');
+            o.push_str(&line[indent..]);
+        } else {
+            o.push_str(line);
+        }
+    }
+    o
 }
 
 const EXT: &[&str] =
@@ -278,8 +420,9 @@ pub fn anchors(t: &str, max: usize) -> Vec<String> {
     };
     for line in t.lines() {
         let tl = line.trim();
-        if tl.starts_with("[#") {
-            if let Some(id) = tl.get(1..14) {
+        // `[#id ...]`, or `[~#id ...]` when compression marked it as literal text.
+        if let Some(r) = tl.strip_prefix('[').map(|r| r.trim_start_matches('~')).filter(|r| r.starts_with('#')) {
+            if let Some(id) = r.get(..13) {
                 add(id, &mut out);
             }
         }
@@ -310,8 +453,24 @@ pub fn anchors(t: &str, max: usize) -> Vec<String> {
     out
 }
 
+/// Whether `pin` stands in `text` on its own: `3.1` is not in `13.1` or `3.1.4`.
+fn mentions(text: &str, pin: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(pin).any(|(i, _)| {
+        let mut before = text[..i].chars().rev();
+        let mut after = text[i + pin.len()..].chars();
+        let (b1, b2) = (before.next(), before.next());
+        let (a1, a2) = (after.next(), after.next());
+        // "v3.1" keeps 3.1: the v is a prefix of the version, not part of another word.
+        let version = pin.starts_with(|c: char| c.is_ascii_digit()) && matches!(b1, Some('v' | 'V')) && !b2.is_some_and(word);
+        let joined_left = pin.starts_with(word) && !version && (b1.is_some_and(word) || (b1 == Some('.') && b2.is_some_and(word)));
+        let joined_right = pin.ends_with(word) && (a1.is_some_and(word) || (a1 == Some('.') && a2.is_some_and(word)));
+        !joined_left && !joined_right
+    })
+}
+
 pub fn verify_summary(summary: &str, pins: &[V]) -> (String, Vec<String>) {
-    let missing: Vec<String> = pins.iter().map(|p| p.s()).filter(|p| !p.is_empty() && !summary.contains(p)).map(String::from).collect();
+    let missing: Vec<String> = pins.iter().map(|p| p.s()).filter(|p| !p.is_empty() && !mentions(summary, p)).map(String::from).collect();
     if missing.is_empty() {
         return (summary.to_string(), missing);
     }
@@ -322,16 +481,34 @@ fn tokenlike(b: &[u8]) -> bool {
     b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/' | b'+' | b'='))
 }
 
-fn put_secret(secret: &str, kind: Option<&str>, map: &mut Vec<V>) -> String {
-    if let Some(m) = map.iter().find(|m| m.get("value").s() == secret) {
-        return m.get("mark").s().to_string();
+/// Collects removed values. Placeholders that the text already contains are never used, so putting
+/// the values back cannot change text that only looked like a placeholder.
+struct Redactor<'a> {
+    source: &'a str,
+    map: Vec<V>,
+    next: usize,
+}
+
+impl Redactor<'_> {
+    fn put(&mut self, secret: &str, kind: Option<&str>) -> String {
+        // A later rule may match around a value that an earlier one already replaced.
+        let whole = if secret.contains("[REDACTED_") { unredact(secret, &self.map).0 } else { secret.to_string() };
+        if let Some(m) = self.map.iter().find(|m| m.get("value").s() == whole) {
+            return m.get("mark").s().to_string();
+        }
+        let mark = loop {
+            self.next += 1;
+            let mark = match kind {
+                Some(k) => format!("[REDACTED_{}_{}]", k, self.next),
+                None => format!("[REDACTED_{}]", self.next),
+            };
+            if !self.source.contains(&mark) {
+                break mark;
+            }
+        };
+        self.map.push(obj(vec![("mark", st(&mark)), ("value", st(&whole))]));
+        mark
     }
-    let mark = match kind {
-        Some(k) => format!("[REDACTED_{}_{}]", k, map.len() + 1),
-        None => format!("[REDACTED_{}]", map.len() + 1),
-    };
-    map.push(obj(vec![("mark", st(&mark)), ("value", st(secret))]));
-    mark
 }
 
 /// Removes credentials and national ids before a prompt leaves the machine. Reversible by map.
@@ -374,7 +551,7 @@ pub fn redact(t: &str) -> (String, Vec<V>) {
         "eyJ",
     ];
     const NAMES: &[&str] = &["API_KEY", "APIKEY", "API-KEY", "ACCESS_KEY", "SIGNING_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PRIVATE_KEY", "PRIVATE-KEY", "CREDENTIAL"];
-    let mut map: Vec<V> = Vec::new();
+    let mut map = Redactor { source: t, map: Vec::new(), next: 0 };
     let mut o = String::new();
     let mut in_key = String::new();
     for line in t.split_inclusive('\n') {
@@ -382,9 +559,9 @@ pub fn redact(t: &str) -> (String, Vec<V>) {
         if !in_key.is_empty() || (tl.starts_with("-----BEGIN") && tl.contains("PRIVATE KEY")) {
             in_key.push_str(line);
             if tl.starts_with("-----END") {
-                let m = put_secret(in_key.trim_end(), None, &mut map);
-                o.push_str(&m);
-                o.push('\n');
+                let body = in_key.trim_end();
+                o.push_str(&map.put(body, None));
+                o.push_str(&in_key[body.len()..]);
                 in_key.clear();
             }
             continue;
@@ -405,12 +582,14 @@ pub fn redact(t: &str) -> (String, Vec<V>) {
                 let wb = w.as_bytes();
                 let rrn = wl == 14 && wb[6] == b'-' && digits(&wb[..6]) && digits(&wb[7..]) && matches!(wb[7], b'1'..=b'8');
                 if pre || rrn {
-                    o.push_str(&put_secret(w, None, &mut map));
+                    o.push_str(&map.put(w, None));
                     pos += wl;
                     continue;
                 }
-                o.push_str(&line[pos..pos + wl.max(1)]);
-                pos += wl.max(1);
+                // On to the next part: a key can follow a slash or an equals sign, as in `?key=...`.
+                let part = w.find(['/', '=', '+', '.']).map_or(wl.max(1), |p| p + 1);
+                o.push_str(&line[pos..pos + part]);
+                pos += part;
                 continue;
             }
             let ch = line[pos..].chars().next().unwrap();
@@ -419,7 +598,9 @@ pub fn redact(t: &str) -> (String, Vec<V>) {
         }
     }
     if !in_key.is_empty() {
-        o.push_str(&put_secret(in_key.trim_end(), None, &mut map));
+        let body = in_key.trim_end();
+        o.push_str(&map.put(body, None));
+        o.push_str(&in_key[body.len()..]);
     }
     // NAME=value forms: scan every match on each line so a second secret on the same line never leaks.
     let mut named_out = String::with_capacity(o.len());
@@ -452,7 +633,7 @@ pub fn redact(t: &str) -> (String, Vec<V>) {
                 }
                 let v = &line[j..e];
                 if v.len() >= 8 && !v.starts_with("[REDACTED") && !v.starts_with('$') && !v.starts_with("os.") && !v.starts_with("process.") {
-                    let m = put_secret(v, None, &mut map);
+                    let m = map.put(v, None);
                     named_out.push_str(&line[cursor..j]);
                     named_out.push_str(&m);
                     cursor = e;
@@ -474,7 +655,7 @@ pub fn redact(t: &str) -> (String, Vec<V>) {
             let e = line[s..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';')).map_or(line.len(), |x| s + x);
             res.push_str(&line[cursor..s]);
             if e - s >= 12 && !line[s..e].starts_with("[REDACTED") {
-                res.push_str(&put_secret(&line[s..e], None, &mut map));
+                res.push_str(&map.put(&line[s..e], None));
                 cursor = e;
             } else {
                 cursor = s;
@@ -484,7 +665,7 @@ pub fn redact(t: &str) -> (String, Vec<V>) {
     }
     let res = url_credentials(&res, &mut map);
     let out = pii(&res, &mut map);
-    (out, map)
+    (out, map.map)
 }
 
 /// Restores `[REDACTED_*]` placeholders using a map returned by `redact`.
@@ -553,20 +734,24 @@ fn is_ref_id(s: &str) -> bool {
 struct Marker<'a> {
     id: &'a str,
     len: usize,
+    /// How many `~` stand before the reference. Any makes it literal text.
+    literal: usize,
     /// For `[#id log N lines, M distinct]`: M, the most sample lines `compress` kept after it.
     log_samples: Option<usize>,
 }
 
-/// Parses a `[#id ...]` or `[same as #id]` reference at the start of `s`.
+/// Parses a `[#id ...]` or `[same as #id]` reference at the start of `s`, or one marked as literal
+/// text with `~` after the bracket.
 fn parse_marker(s: &str) -> Option<Marker<'_>> {
-    if !s.starts_with('[') {
+    let rest = s.strip_prefix('[')?;
+    let body = rest.trim_start_matches('~');
+    let literal = rest.len() - body.len();
+    let close = body.bytes().take(MAX_MARKER_BYTES).position(|c| c == b']' || c == b'\n' || c == b'\r')?;
+    if body.as_bytes()[close] != b']' {
         return None;
     }
-    let close = s.bytes().take(MAX_MARKER_BYTES).position(|c| c == b']' || c == b'\n' || c == b'\r')?;
-    if s.as_bytes()[close] != b']' {
-        return None;
-    }
-    let inner = &s[1..close];
+    let inner = &body[..close];
+    let len = 1 + literal + close + 1;
     if let Some(rest) = inner.strip_prefix('#') {
         let mut words = rest.split_whitespace();
         let id = words.next()?;
@@ -579,10 +764,39 @@ fn parse_marker(s: &str) -> Option<Marker<'_>> {
         } else {
             None
         };
-        return Some(Marker { id, len: close + 1, log_samples });
+        return Some(Marker { id, len, literal, log_samples });
     }
     let id = inner.strip_prefix("same as #")?.trim();
-    is_ref_id(id).then_some(Marker { id, len: close + 1, log_samples: None })
+    let id = id.strip_suffix(", shown above").unwrap_or(id);
+    is_ref_id(id).then_some(Marker { id, len, literal, log_samples: None })
+}
+
+/// Adds or removes one `~` in everything that reads as a reference. The two are exact inverses, as
+/// `~` does not change where a reference starts or ends.
+fn mark_refs(t: &str, add: bool) -> String {
+    let mut o = String::with_capacity(t.len());
+    let (mut i, mut plain) = (0, 0);
+    while let Some(rel) = t[i..].find('[') {
+        i += rel;
+        let Some(m) = parse_marker(&t[i..]) else {
+            i += 1;
+            continue;
+        };
+        if add || m.literal > 0 {
+            o.push_str(&t[plain..=i]);
+            if add {
+                o.push('~');
+            }
+            plain = i + 1 + usize::from(!add);
+        }
+        i += m.len;
+    }
+    o.push_str(&t[plain..]);
+    o
+}
+
+fn escape_refs(t: &str) -> String {
+    mark_refs(t, true)
 }
 
 /// Bytes of the sample lines that `compress` kept after a log reference: lines of the original
@@ -591,16 +805,17 @@ fn log_sample_len(rest: &str, body: &str, max_lines: usize) -> usize {
     if !rest.starts_with('\n') {
         return 0;
     }
-    let lines: BTreeSet<&str> = body.split('\n').collect();
+    let lines: BTreeSet<&str> = body.split('\n').map(|l| l.trim_end_matches('\r')).collect();
     let mut skip = 0;
     for _ in 0..max_lines {
         let Some(tail) = rest[skip..].strip_prefix('\n') else { break };
         let line = tail.split('\n').next().unwrap_or("");
-        let base = match line.rfind(" (x") {
-            Some(p) if line.ends_with(')') && line[p + 3..line.len() - 1].bytes().all(|c| c.is_ascii_digit()) && line.len() > p + 4 => &line[..p],
-            _ => line,
+        let shown = mark_refs(line.trim_end_matches('\r'), false);
+        let base = match shown.rfind(" (x") {
+            Some(p) if shown.ends_with(')') && shown.len() > p + 4 && shown[p + 3..shown.len() - 1].bytes().all(|c| c.is_ascii_digit()) => &shown[..p],
+            _ => shown.as_str(),
         };
-        if line.is_empty() || !(lines.contains(base) || lines.contains(line)) {
+        if shown.is_empty() || !(lines.contains(base) || lines.contains(shown.as_str())) {
             break;
         }
         skip += 1 + line.len();
@@ -608,31 +823,36 @@ fn log_sample_len(rest: &str, body: &str, max_lines: usize) -> usize {
     skip
 }
 
+/// Ids in order of appearance, each once.
+#[derive(Default)]
+struct IdList {
+    list: Vec<String>,
+    have: BTreeSet<String>,
+}
+
+impl IdList {
+    fn add(&mut self, id: &str) {
+        if !self.have.contains(id) {
+            self.have.insert(id.to_string());
+            self.list.push(id.to_string());
+        }
+    }
+}
+
 struct Expander<'a> {
-    archive: &'a V,
+    archive: BTreeMap<&'a str, &'a str>,
     only: &'a [String],
     limit_depth: usize,
     visiting: Vec<String>,
-    expanded: Vec<String>,
-    missing: Vec<String>,
+    expanded: IdList,
+    missing: IdList,
     cycles: usize,
     budget: usize,
     truncated: bool,
     out: String,
 }
 
-impl<'a> Expander<'a> {
-    fn lookup(&self, id: &str) -> Option<&'a str> {
-        let archive: &'a V = self.archive;
-        match archive.get(id) {
-            V::Str(s) => Some(s.as_str()),
-            _ => match archive.get(&format!("#{id}")) {
-                V::Str(s) => Some(s.as_str()),
-                _ => None,
-            },
-        }
-    }
-
+impl Expander<'_> {
     fn push_capped(&mut self, s: &str) {
         let room = MAX_EXPAND_BYTES.saturating_sub(self.out.len());
         if s.len() <= room {
@@ -660,15 +880,23 @@ impl<'a> Expander<'a> {
                 i += 1;
                 continue;
             };
+            if m.literal > 0 {
+                // Only the text itself was written by `compress`. An original is shown as it is, and
+                // a partial expansion keeps the marks for the next one.
+                if depth == 0 && self.only.is_empty() {
+                    self.push_capped(&src[plain..=i]);
+                    plain = i + 2;
+                }
+                i += m.len;
+                continue;
+            }
             let allowed = self.only.is_empty() || self.only.iter().any(|x| x.trim_start_matches('#') == m.id);
             if !allowed {
                 i += m.len;
                 continue;
             }
-            let Some(body) = self.lookup(m.id) else {
-                if !self.missing.iter().any(|x| x == m.id) {
-                    self.missing.push(m.id.to_string());
-                }
+            let Some(&body) = self.archive.get(m.id) else {
+                self.missing.add(m.id);
                 i += m.len;
                 continue;
             };
@@ -684,9 +912,7 @@ impl<'a> Expander<'a> {
             }
             self.budget -= 1;
             self.push_capped(&src[plain..i]);
-            if !self.expanded.iter().any(|x| x == m.id) {
-                self.expanded.push(m.id.to_string());
-            }
+            self.expanded.add(m.id);
             if depth + 1 < self.limit_depth {
                 self.visiting.push(m.id.to_string());
                 self.walk(body, depth + 1);
@@ -709,45 +935,57 @@ impl<'a> Expander<'a> {
 /// Rehydrates `[#id ...]` and `[same as #id]` references against an archive object (`id -> body`).
 /// Originals that contain references are expanded too, up to `max_depth` levels. A reference to an
 /// id already being expanded is a cycle and stays as it is. For a log reference, the sample lines
-/// that `compress` kept after it are dropped, as the original contains them.
+/// that `compress` kept after it are dropped, as the original contains them. With `max_depth` 1 this
+/// is the exact inverse of `compress`: references that were part of the original stay references.
 pub fn expand(text: &str, archive: &V, only: &[String], max_depth: usize) -> ExpandOut {
+    let mut index: BTreeMap<&str, &str> = BTreeMap::new();
+    if let V::Obj(items) = archive {
+        // An exact id wins over one written with its `#`.
+        for hashed in [false, true] {
+            for (id, body) in items {
+                if let (V::Str(b), true) = (body, id.starts_with('#') == hashed) {
+                    index.entry(id.strip_prefix('#').unwrap_or(id)).or_insert(b);
+                }
+            }
+        }
+    }
     let mut x = Expander {
-        archive,
+        archive: index,
         only,
         limit_depth: max_depth.clamp(1, 8),
         visiting: Vec::new(),
-        expanded: Vec::new(),
-        missing: Vec::new(),
+        expanded: IdList::default(),
+        missing: IdList::default(),
         cycles: 0,
         budget: MAX_EXPANSIONS,
         truncated: false,
         out: String::with_capacity(text.len()),
     };
     x.walk(text, 0);
-    ExpandOut { text: x.out, expanded: x.expanded, missing: x.missing, cycles: x.cycles, truncated: x.truncated }
+    ExpandOut { text: x.out, expanded: x.expanded.list, missing: x.missing.list, cycles: x.cycles, truncated: x.truncated }
 }
 
 /// Every distinct archive id referenced as `[#id ...]` or `[same as #id]`, in order of appearance.
 pub fn ref_ids(text: &str) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
+    let mut ids = IdList::default();
     let mut i = 0;
     while let Some(rel) = text[i..].find('[') {
         i += rel;
         match parse_marker(&text[i..]) {
             Some(m) => {
-                if !ids.iter().any(|x| x == m.id) {
-                    ids.push(m.id.to_string());
+                if m.literal == 0 {
+                    ids.add(m.id);
                 }
                 i += m.len;
             }
             None => i += 1,
         }
     }
-    ids
+    ids.list
 }
 
 /// `scheme://user:password@host`: the password goes, the rest of the address stays readable.
-fn url_credentials(t: &str, map: &mut Vec<V>) -> String {
+fn url_credentials(t: &str, map: &mut Redactor) -> String {
     let mut out = String::with_capacity(t.len());
     let mut rest = t;
     while let Some(i) = rest.find("://") {
@@ -759,7 +997,7 @@ fn url_credentials(t: &str, map: &mut Vec<V>) -> String {
             if let Some(colon) = auth[..at].find(':') {
                 let secret = &auth[colon + 1..at];
                 if !secret.is_empty() && !secret.starts_with("[REDACTED") {
-                    let mark = put_secret(secret, None, map);
+                    let mark = map.put(secret, None);
                     out.push_str(&auth[..colon + 1]);
                     out.push_str(&mark);
                     out.push_str(&tail[at..end]);
@@ -817,7 +1055,7 @@ fn number_kind(s: &str) -> Option<&'static str> {
 }
 
 /// Same categories as sentinel-kit's local redactor, here so every host gets them, browsers included.
-fn pii(t: &str, map: &mut Vec<V>) -> String {
+fn pii(t: &str, map: &mut Redactor) -> String {
     let b = t.as_bytes();
     let mut o = String::with_capacity(t.len());
     let mut i = 0;
@@ -839,7 +1077,7 @@ fn pii(t: &str, map: &mut Vec<V>) -> String {
                 let tld = dom.rsplit('.').next().unwrap_or("");
                 if dom.contains('.') && tld.len() >= 2 && tld.bytes().all(|x| x.is_ascii_alphabetic()) {
                     let end = e + 1 + dom.len();
-                    o.push_str(&put_secret(&t[i..end], Some("EMAIL"), map));
+                    o.push_str(&map.put(&t[i..end], Some("EMAIL")));
                     i = end;
                     continue;
                 }
@@ -853,7 +1091,7 @@ fn pii(t: &str, map: &mut Vec<V>) -> String {
             let after = e >= b.len() || !(b[e].is_ascii_alphanumeric() || matches!(b[e], b'-' | b'_'));
             if after {
                 if let Some(kind) = number_kind(&t[i..e]) {
-                    o.push_str(&put_secret(&t[i..e], Some(kind), map));
+                    o.push_str(&map.put(&t[i..e], Some(kind)));
                     i = e;
                     continue;
                 }

@@ -1,1 +1,2 @@
 kernel/prompts.txt text eol=lf
+kernel/tests/vectors.jsonl text eol=lf
