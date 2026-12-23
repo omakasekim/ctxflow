@@ -28,7 +28,7 @@ const OUTCOME = {
   fast: 'Fast mode.',
   budget: 'Stopped at your token limit.',
   single: 'Only one model answered.',
-  chair_failed: 'The final model failed.',
+  chair_failed: 'There is no final decision: the final model gave no usable answer.',
   failed: 'No model answered.'
 };
 
@@ -56,7 +56,13 @@ async function openSession() {
 
 let kernel, companion = null, running = null, mode = store.get('mode', 'auto'), lastDecision = '';
 const keys = store.get('keys', {});
-let limits = store.get('limits', { max_tokens: 20000, confirm_over: 15000, daily_tokens: 200000 });
+const DEFAULT_LIMITS = { max_tokens: 20000, confirm_over: 15000, daily_tokens: 200000 };
+// A saved value that is not a number from 0 up would read as "no limit", so it is replaced.
+const amount = (v, fallback) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fallback);
+function cleanLimits(saved, base = DEFAULT_LIMITS) {
+  return Object.fromEntries(Object.keys(DEFAULT_LIMITS).map((k) => [k, amount(saved?.[k], amount(base?.[k], DEFAULT_LIMITS[k]))]));
+}
+let limits = cleanLimits(store.get('limits', null));
 
 // ── safe rendering: model text only ever becomes text nodes ───────────────────
 function inline(parent, text) {
@@ -144,7 +150,7 @@ function buildKeys() {
     $('rememberKeys').parentElement.hidden = true;
     return;
   }
-  $('keysNote').textContent = 'Keys stay in this browser and go only to the provider you use. Local models need none. Claude needs `ctxflow serve`.';
+  $('keysNote').textContent = 'Keys go only to the provider you use, and are forgotten when you close this page unless you choose to remember them. Local models need none. Claude needs `ctxflow serve`.';
   $('rememberKeys').checked = store.get('rememberKeys', false);
   for (const [env, label] of KEYS) {
     const row = document.createElement('div'); row.className = 'seat';
@@ -164,13 +170,13 @@ function buildLimits() {
   const fields = [['limRun', 'max_tokens'], ['limAsk', 'confirm_over'], ['limDay', 'daily_tokens']];
   for (const [id, k] of fields) {
     $(id).value = limits[k];
-    $(id).addEventListener('change', () => { limits[k] = Math.max(0, Number($(id).value) || 0); store.set('limits', limits); refreshHint(); refreshStatus(); });
+    $(id).addEventListener('change', () => { if ($(id).value.trim() === '') $(id).value = DEFAULT_LIMITS[k]; limits[k] = amount(Number($(id).value), limits[k]); $(id).value = limits[k]; store.set('limits', limits); refreshHint(); refreshStatus(); });
   }
 }
 
 // ── spending ──────────────────────────────────────────────────────────────────
 function todayKey() { return 'used.' + new Date().toDateString(); }
-function usedToday() { return companion ? companion.today : store.get(todayKey(), 0); }
+function usedToday() { return companion ? companion.today : amount(store.get(todayKey(), 0), 0); }
 function addUsage(model, input, output) {
   if (isLocal(model)) return;
   if (companion) { companion.today += input + output; return; }
@@ -215,7 +221,7 @@ function makeCompanionTransport() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
     if (data.removed) noteRemoved(data.removed);
-    return { text: data.text, input: data.input, output: data.output, local: data.local };
+    return { text: data.text, input: data.input, output: data.output, local: data.local, model: data.model, truncated: data.truncated };
   };
 }
 let removedCount = 0;
@@ -282,7 +288,7 @@ async function start() {
   if (c.seats.length < 2) { $('models').open = true; notice2('Choose at least two models.'); return; }
   const wc = worstCase();
   if (!allLocal() && limits.confirm_over && wc > limits.confirm_over) {
-    $('confirmText').textContent = 'This run could use up to about ' + wc.toLocaleString() + ' tokens. It stops at ' + limits.max_tokens.toLocaleString() + '.';
+    $('confirmText').textContent = 'This run could use up to about ' + wc.toLocaleString() + ' tokens. ' + (limits.max_tokens ? 'It stops at ' + limits.max_tokens.toLocaleString() + '.' : 'No limit is set for a run.');
     $('confirm').hidden = false;
     return;
   }
@@ -295,7 +301,8 @@ async function execute(question, c) {
   if (limits.daily_tokens && !allLocal()) {
     const left = limits.daily_tokens - usedToday();
     if (left <= 0) { notice2('Today’s limit is used up. Use local models or raise the limit.'); $('limits').open = true; return; }
-    limit = Math.min(limit, left);
+    // 0 means no limit for the run, and that must not lift the daily one.
+    limit = limit ? Math.min(limit, left) : left;
   }
   resetResults(c.seats);
   setBusy(true);
@@ -321,7 +328,7 @@ async function execute(question, c) {
     const bits = [OUTCOME[r.mode] || r.mode, r.calls + ' calls', total.toLocaleString() + ' tokens'];
     if (typeof r.agreement === 'number') bits.push('agreement ' + Math.round(r.agreement * 100) + '%');
     if (r.condorcet_winner?.model) bits.push('pairwise winner: ' + r.condorcet_winner.model);
-    if (r.independent_models < 2) bits.push('one model only, so this is not independent agreement');
+    if (r.independent_models < 2 && r.mode !== 'failed') bits.push('one model only, so this is not independent agreement');
     if (removedCount) bits.push(removedCount + ' sensitive item(s) removed before sending');
     $('decisionMeta').textContent = bits.join(' · ');
     $('decision').hidden = false;
@@ -344,7 +351,8 @@ async function boot() {
       const res = await fetch('/api/status', { headers: { 'X-Ctxflow-Token': token } });
       if (res.ok) {
         companion = await res.json();
-        if (!store.get('limits', null)) limits = companion.limits;
+        if (!store.get('limits', null)) limits = cleanLimits(companion.limits);
+        companion.today = amount(companion.today, 0);
       }
     } catch {}
   }
