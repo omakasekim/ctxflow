@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Security
+
+- A project config that is not valid UTF-8, or cannot be read, counted as no config at all. The project was then treated as trusted, so the mod's hooks ran in a repository nobody had vouched for, and the config's own limits did not apply. It is an error now.
+
 ## [0.5.0] - 2026-12-24
 
 Added

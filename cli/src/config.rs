@@ -121,16 +121,18 @@ pub fn is_trusted(root: &Path, text: &str) -> bool {
     std::fs::read_to_string(trust_path(root)).is_ok_and(|saved| saved == text)
 }
 
-pub fn project_config_text(root: &Path) -> Option<String> {
+/// The project's config, or `None` if there is none. One that is there but cannot be read is an
+/// error: treated as missing, it would count as trusted, and its limits would not apply.
+pub fn project_config_text(root: &Path) -> R<Option<String>> {
     let path = root.join(CONFIG_DIR).join(CONFIG_FILE);
-    if fs_meta_is_link(&root.join(CONFIG_DIR)) || fs_meta_is_link(&path) {
-        return None;
+    if fs_meta_is_link(&root.join(CONFIG_DIR)) || fs_meta_is_link(&path) || !path.is_file() {
+        return Ok(None);
     }
-    std::fs::read_to_string(path).ok()
+    std::fs::read_to_string(&path).map(Some).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn trust(root: &Path) -> R<()> {
-    let text = project_config_text(root).ok_or("no project config to trust here")?;
+    let text = project_config_text(root)?.ok_or("no project config to trust here")?;
     let path = trust_path(root);
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     write_new(&path, text.as_bytes())
@@ -142,7 +144,7 @@ pub fn untrust(root: &Path) {
 
 /// The sensitive settings a project config would apply once trusted.
 pub fn pending_sensitive(root: &Path) -> R<Vec<String>> {
-    let Some(text) = project_config_text(root) else { return Ok(Vec::new()) };
+    let Some(text) = project_config_text(root)? else { return Ok(Vec::new()) };
     let mut base = parse_toml(DEFAULT_TOML, "built-in config")?;
     merge_user(&mut base)?;
     let mut project = parse_toml(&text, "project config")?;
@@ -199,7 +201,7 @@ pub fn load(root: &Path, profile: Option<&str>) -> R<V> {
     merge_user(&mut cfg)?;
     let mut trusted = true;
     let mut ignored = Vec::new();
-    if let Some(text) = project_config_text(root) {
+    if let Some(text) = project_config_text(root)? {
         let mut project = parse_toml(&text, &root.join(CONFIG_DIR).join(CONFIG_FILE).display().to_string())?;
         trusted = is_trusted(root, &text);
         if !trusted {

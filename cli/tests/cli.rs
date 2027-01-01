@@ -1046,6 +1046,17 @@ fn a_cloned_config_cannot_send_keys_or_prompts_elsewhere() {
 }
 
 #[test]
+fn a_config_that_cannot_be_read_is_an_error_not_no_config() {
+    let p = Proj::new(ECHO_CFG);
+    std::fs::write(p.root.join(".ctxflow/config.toml"), b"[routing]\nadvisor = [\"echo:x\"]\n[council]\ndaily_tokens = 1\n# caf\xe9\n").unwrap();
+    for args in [&["line"][..], &["status"], &["trust"], &["advise", "manual", "--auto", "q"]] {
+        let r = p.run(args);
+        assert!(!r.ok && r.out.is_empty(), "{args:?} went on as if the project were trusted: {}{}", r.out, r.err);
+        assert!(r.err.contains("config.toml") && r.err.contains("UTF-8"), "{}", r.err);
+    }
+}
+
+#[test]
 fn hooks_stay_silent_in_untrusted_projects() {
     let m = mock(|_| chat("OK"));
     let p = advisor_project(&m);
