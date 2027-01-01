@@ -27,7 +27,12 @@ jobs:
           cp -R hosts/web/. dist/web/
           cp hosts/js/dist/index.mjs hosts/js/dist/kernel.wasm dist/web/engine/
           tar -czf "ctxflow-web-$GITHUB_REF_NAME.tar.gz" -C dist web
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes "ctxflow-web-$GITHUB_REF_NAME.tar.gz"
+          # A release made on GitHub's own page brings its tag and its text with it.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null; then
+            gh release upload "$GITHUB_REF_NAME" "ctxflow-web-$GITHUB_REF_NAME.tar.gz"
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes "ctxflow-web-$GITHUB_REF_NAME.tar.gz"
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
 
