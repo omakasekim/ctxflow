@@ -7,8 +7,11 @@ self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);
   if (e.request.method !== 'GET' || u.origin !== location.origin || u.pathname.includes('/api/')) return;
   e.respondWith(fetch(e.request).then((r) => {
-    const copy = r.clone();
-    caches.open(CACHE).then((c) => c.put(e.request, copy));
+    // An error page must not replace the copy that works offline.
+    if (r.ok) {
+      const copy = r.clone();
+      e.waitUntil(caches.open(CACHE).then((c) => c.put(e.request, copy)));
+    }
     return r;
   }).catch(() => caches.match(e.request)));
 });
