@@ -6,6 +6,10 @@ Security
 
 - A project config that is not valid UTF-8, or cannot be read, counted as no config at all. The project was then treated as trusted, so the mod's hooks ran in a repository nobody had vouched for, and the config's own limits did not apply. It is an error now.
 
+Fixed
+
+- A model written as `Gemini:x` or `ollama: x` ran as `gemini:x` or `ollama:x` but was counted under its own name: its limits in `[budget.models]` did not apply, and a local model used up the daily cloud limit. Every spelling now counts as the same model, in the ledger written so far too.
+
 ## [0.5.0] - 2026-12-24
 
 Added

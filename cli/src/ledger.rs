@@ -1,7 +1,7 @@
 //! Usage ledger and budget guard. Global (~/.ctxflow/usage.jsonl), as free-tier limits are per
 //! account rather than per repository.
-use crate::backends::is_local;
-use crate::config::model_budget;
+use crate::backends::{counted_as, is_local};
+use crate::config::{for_model, model_budget};
 use crate::util::{civil_from_days, ctxflow_home, days_from_civil, log, now};
 use ctxflow_kernel::json::{obj, parse, st, V};
 use std::collections::BTreeMap;
@@ -18,7 +18,7 @@ fn ledger_path() -> PathBuf {
 #[allow(clippy::too_many_arguments)]
 pub fn record(spec: &str, input: u64, output: u64, kind: &str, estimated: bool, project: &str, cost_usd: Option<f64>) {
     let mut items =
-        vec![("ts", V::Num(now())), ("model", st(spec)), ("in", V::Num(input as f64)), ("out", V::Num(output as f64)), ("kind", st(kind)), ("est", V::Bool(estimated)), ("project", st(project))];
+        vec![("ts", V::Num(now())), ("model", st(&counted_as(spec))), ("in", V::Num(input as f64)), ("out", V::Num(output as f64)), ("kind", st(kind)), ("est", V::Bool(estimated)), ("project", st(project))];
     if let Some(c) = cost_usd {
         items.push(("cost_usd", V::Num(c)));
     }
@@ -91,7 +91,7 @@ pub fn usage_window() -> BTreeMap<String, Usage> {
     let day_start = pacific_midnight(t);
     let mut stats: BTreeMap<String, Usage> = BTreeMap::new();
     for e in entries_since(day_start.min(t - 60.0)) {
-        let u = stats.entry(e.get("model").s().to_string()).or_default();
+        let u = stats.entry(counted_as(e.get("model").s())).or_default();
         let (input, output) = (nonneg_u64(e.get("in")), nonneg_u64(e.get("out")));
         let ts = e.get("ts").n(0.0);
         if ts >= t - 60.0 {
@@ -111,7 +111,8 @@ pub fn total_today(cfg: &V) -> u64 {
     entries_since(pacific_midnight(now()))
         .iter()
         .filter(|e| {
-            let backend = e.get("model").s().split(':').next().unwrap_or("");
+            let model = counted_as(e.get("model").s());
+            let backend = model.split(':').next().unwrap_or("");
             backend != "echo" && !is_local(backend, cfg)
         })
         .fold(0u64, |sum, e| sum.saturating_add(nonneg_u64(e.get("in"))).saturating_add(nonneg_u64(e.get("out"))))
@@ -124,7 +125,7 @@ pub fn check(cfg: &V, spec: &str, est_input: u64, est_output: u64) -> (Option<St
         return (None, false);
     }
     let ratio = cfg.get("budget").get("safety_ratio").n(0.9);
-    let used = usage_window().get(spec).copied().unwrap_or_default();
+    let used = usage_window().get(&counted_as(spec)).copied().unwrap_or_default();
     let mut hits: Vec<(&str, String)> = Vec::new();
     for (key, planned) in [("rpd", 1), ("tpd", est_input.saturating_add(est_output)), ("rpm", 1), ("tpm", est_input)] {
         let limit = limits.get(key).n(0.0) as u64;
@@ -283,7 +284,7 @@ fn nonneg_f64(v: &V) -> Option<f64> {
 }
 
 fn pricing_cost(cfg: &V, spec: &str, input: u64, output: u64) -> f64 {
-    let p = cfg.get("pricing").get(spec);
+    let p = for_model(cfg.get("pricing"), spec);
     if !matches!(p, V::Obj(_)) {
         return 0.0;
     }
@@ -330,7 +331,7 @@ pub fn summarize_text(text: &str, cfg: &V, now_ts: f64, days: Option<u64>, proje
                 continue;
             }
         }
-        let model = e.get("model").s();
+        let model = &counted_as(e.get("model").s());
         if model.is_empty() {
             rep.skipped_lines += 1;
             continue;

@@ -535,6 +535,23 @@ fn local_tokens_do_not_count_against_the_limit() {
 }
 
 #[test]
+fn a_model_written_another_way_counts_as_the_same_model() {
+    let p = Proj::new(&format!("{ECHO_CFG}\n[pricing.\"Gemini:x\"]\ninput_per_mtok = 1.0\n"));
+    assert!(p.run(&["ask", "--no-remember", "-m", "echo:limited", "q"]).ok);
+    for spec in ["echo:limited", "Echo:limited", " ECHO: limited"] {
+        let r = p.run(&["ask", "--no-remember", "-m", spec, "q"]);
+        assert!(!r.ok && r.err.contains("budget"), "{spec:?} got past the limit: {}", r.err);
+    }
+    p.ledger_line("Ollama:x", 900_000);
+    assert!(p.run(&["line"]).out.contains("today 0%"), "a local model is local under any spelling");
+    p.ledger_line("Gemini:x", 50_000);
+    p.ledger_line("gemini:x", 50_000);
+    let stats = result(&p.run(&["stats", "--json"]));
+    let row = stats.get("by_model").arr().iter().find(|m| m.get("model").s() == "gemini:x").cloned().unwrap();
+    assert_eq!((row.get("calls").n(0.0), row.get("cost_usd").n(0.0)), (2.0, 0.1));
+}
+
+#[test]
 fn a_low_token_limit_ends_the_run_and_says_so() {
     let m = council_mock(SPLIT, |_| 3);
     let p = Proj::new(&format!("{COUNCIL_CFG}\n[council]\nmax_tokens = 400\n{}", providers(&m.url, &["a", "b", "c", "z"])));

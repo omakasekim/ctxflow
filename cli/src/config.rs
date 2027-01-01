@@ -5,6 +5,7 @@
 //! could run a program, send a key or a prompt somewhere else, read files outside the project, or
 //! remove spending limits apply only after the user has read the file and run `ctxflow trust`.
 //! A trust record is an exact copy of the file, so any later change needs trust again.
+use crate::backends::counted_as;
 use crate::util::{ctxflow_home, fs_meta_is_link, strs, write_new, R};
 use ctxflow_kernel::compress::hash_id;
 use ctxflow_kernel::json::{st, V};
@@ -235,8 +236,15 @@ pub fn load(root: &Path, profile: Option<&str>) -> R<V> {
     Ok(cfg)
 }
 
+/// A model's entry in a table keyed by model, however either side spells the backend.
+pub fn for_model<'a>(table: &'a V, spec: &str) -> &'a V {
+    let V::Obj(models) = table else { return &V::Null };
+    let spec = counted_as(spec);
+    models.iter().find(|(name, _)| counted_as(name) == spec).map_or(&V::Null, |(_, entry)| entry)
+}
+
 pub fn model_budget<'a>(cfg: &'a V, spec: &str) -> &'a V {
-    cfg.get("budget").get("models").get(spec)
+    for_model(cfg.get("budget").get("models"), spec)
 }
 
 /// Seats, chair and fallbacks of the active profile, or a cheap default from [routing].

@@ -305,7 +305,7 @@ fn print_status(eng: &Engine) {
     ));
     say("\nusage today (since 00:00 Pacific) / last 60s, vs. configured limits:");
     let stats = ledger::usage_window();
-    let specs: BTreeSet<String> = stats.keys().cloned().chain(engine::routed_models(&eng.cfg)).collect();
+    let specs: BTreeSet<String> = stats.keys().cloned().chain(engine::routed_models(&eng.cfg).iter().map(|m| backends::counted_as(m))).collect();
     for spec in specs {
         let u = stats.get(&spec).copied().unwrap_or_default();
         let lim = config::model_budget(&eng.cfg, &spec);

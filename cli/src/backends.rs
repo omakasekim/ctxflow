@@ -61,6 +61,11 @@ pub fn parse_spec(spec: &str) -> Result<(String, String), BackendError> {
     }
 }
 
+/// One name per model for counting: `Gemini: x` runs as `gemini:x`, so it has to count as that too.
+pub fn counted_as(spec: &str) -> String {
+    parse_spec(spec).map_or_else(|_| spec.to_string(), |(b, m)| format!("{b}:{m}"))
+}
+
 pub fn is_local(backend: &str, cfg: &V) -> bool {
     backend == "ollama" || cfg.get("providers").get(backend).get("local").b()
 }
@@ -407,5 +412,7 @@ mod tests {
     fn specs_need_a_backend() {
         assert!(parse_spec("noprefix").is_err());
         assert_eq!(parse_spec("Gemini:x:y").ok(), Some(("gemini".to_string(), "x:y".to_string())));
+        assert_eq!(counted_as(" Gemini: X:y"), "gemini:X:y");
+        assert_eq!(counted_as("noprefix"), "noprefix");
     }
 }

@@ -215,7 +215,7 @@ fn llm(stream: &mut TcpStream, sh: &Shared, body: &[u8]) {
         return error_json(stream, 400, "bad request");
     }
     let cfg = &sh.cfg;
-    let backend = model.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let backend = backends::counted_as(model).split(':').next().unwrap_or("").to_string();
     let local = backends::is_local(&backend, cfg);
     let daily = cfg.get("council").get("daily_tokens").n(0.0) as u64;
     if !local && daily > 0 && ledger::total_today(cfg) >= daily {
