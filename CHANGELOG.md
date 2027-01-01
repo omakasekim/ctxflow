@@ -11,6 +11,7 @@ Fixed
 - A model written as `Gemini:x` or `ollama: x` ran as `gemini:x` or `ollama:x` but was counted under its own name: its limits in `[budget.models]` did not apply, and a local model used up the daily cloud limit. Every spelling now counts as the same model, in the ledger written so far too.
 - `ctxflow progress` and `handoff` cut off the closing fence of a code block at the end of PROGRESS.md, and replaced the file with nothing if the model sent back an empty fenced block.
 - Two commands at the same time, such as an `ask` while the mod's hook asks the advisor, overwrote each other's session: a turn or the advisor's count was lost, or the later one failed with "File exists".
+- Output that could not be written, for example `ctxflow expand --exact > copy.log` on a full disk, counted as success. The command fails now. A closed pipe, as with `| head`, is still fine.
 
 ## [0.5.0] - 2026-12-24
 

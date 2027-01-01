@@ -954,7 +954,8 @@ fn run() -> R<()> {
 }
 
 fn main() {
-    if let Err(e) = run() {
+    let lost = |()| if util::output_lost() { Err("the output could not be written in full".to_string()) } else { Ok(()) };
+    if let Err(e) = run().and_then(lost) {
         eprintln!("ctxflow: {}", for_terminal(&e));
         std::process::exit(1);
     }

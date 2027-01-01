@@ -1361,6 +1361,24 @@ fn bytes_that_are_not_text_are_refused_not_changed() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn output_that_cannot_be_written_is_a_failure() {
+    let p = Proj::new(ECHO_CFG);
+    let log = "2026-11-08 10:00:00 INFO tick\n".repeat(50);
+    let short = p.run_input(&["compress"], &log).out;
+    for args in [&["expand", "--exact", &short][..], &["compress", &log], &["stats", "--json"]] {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let o = p.cmd(args).stdin(Stdio::null()).stdout(full).stderr(Stdio::piped()).spawn().unwrap().wait_with_output().unwrap();
+        assert!(!o.status.success(), "{args:?} reported success on a full disk");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("could not be written"));
+    }
+    // A reader that has seen enough is not an error.
+    let mut child = p.cmd(&["expand", "--exact", &short]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    drop(child.stdout.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn a_changed_original_is_not_returned() {
     let p = Proj::new(ECHO_CFG);
     let code: String = format!("```py\n{}```", (0..40).map(|i| format!("v{i} = {i}\n")).collect::<String>());

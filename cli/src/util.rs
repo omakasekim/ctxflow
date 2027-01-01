@@ -2,9 +2,10 @@
 use ctxflow_kernel::compress::estimate;
 use ctxflow_kernel::dispatch;
 use ctxflow_kernel::json::{obj, parse, st, V};
-use std::io::{IsTerminal, Read, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type R<T> = Result<T, String>;
@@ -67,22 +68,31 @@ pub fn log(msg: &str) {
     dim(&format!("[ctxflow] {msg}"));
 }
 
-/// Printing to a closed pipe (`ctxflow show x | head`) must not crash the program.
+static OUTPUT_LOST: AtomicBool = AtomicBool::new(false);
+
+/// True if output could not be written, for example to a full disk. The command must not report success.
+pub fn output_lost() -> bool {
+    OUTPUT_LOST.load(Ordering::Relaxed)
+}
+
+/// Printing to a closed pipe (`ctxflow show x | head`) must not crash the program, and is no failure.
+fn print(text: &str) {
+    let mut out = std::io::stdout().lock();
+    if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err_and(|e| e.kind() != ErrorKind::BrokenPipe) {
+        OUTPUT_LOST.store(true, Ordering::Relaxed);
+    }
+}
+
 pub fn say(text: &str) {
     let shown = if std::io::stdout().is_terminal() { for_terminal(text) } else { text.to_string() };
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(shown.as_bytes());
-    let _ = out.write_all(b"\n");
-    let _ = out.flush();
+    print(&format!("{shown}\n"));
 }
 
 /// Text whose bytes matter: written as it is to a file or a pipe. A terminal would act on control
 /// codes in it, so there they are left out, and the reader is told.
 pub fn write_exact(text: &str) {
     let shown = if std::io::stdout().is_terminal() { for_terminal(text) } else { text.to_string() };
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(shown.as_bytes());
-    let _ = out.flush();
+    print(&shown);
     if shown != text.replace('\r', "") {
         dim("\n── control or hidden characters are not shown on a terminal; send the output to a file for the exact bytes");
     }
