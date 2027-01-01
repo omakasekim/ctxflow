@@ -17,8 +17,15 @@ fn ledger_path() -> PathBuf {
 
 #[allow(clippy::too_many_arguments)]
 pub fn record(spec: &str, input: u64, output: u64, kind: &str, estimated: bool, project: &str, cost_usd: Option<f64>) {
-    let mut items =
-        vec![("ts", V::Num(now())), ("model", st(&counted_as(spec))), ("in", V::Num(input as f64)), ("out", V::Num(output as f64)), ("kind", st(kind)), ("est", V::Bool(estimated)), ("project", st(project))];
+    let mut items = vec![
+        ("ts", V::Num(now())),
+        ("model", st(&counted_as(spec))),
+        ("in", V::Num(input as f64)),
+        ("out", V::Num(output as f64)),
+        ("kind", st(kind)),
+        ("est", V::Bool(estimated)),
+        ("project", st(project)),
+    ];
     if let Some(c) = cost_usd {
         items.push(("cost_usd", V::Num(c)));
     }

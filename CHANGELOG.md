@@ -5,6 +5,7 @@
 Security
 
 - A project config that is not valid UTF-8, or cannot be read, counted as no config at all. The project was then treated as trusted, so the mod's hooks ran in a repository nobody had vouched for, and the config's own limits did not apply. It is an error now.
+- `ctxflow handoff` and `progress` put SPEC.md, the summary and the collected deltas into their prompts as they were, so text in them could imitate a heading such as `=== USER NOTE ===`. Those lines get a backslash, as in other prompts.
 
 Fixed
 
@@ -12,6 +13,7 @@ Fixed
 - `ctxflow progress` and `handoff` cut off the closing fence of a code block at the end of PROGRESS.md, and replaced the file with nothing if the model sent back an empty fenced block.
 - Two commands at the same time, such as an `ask` while the mod's hook asks the advisor, overwrote each other's session: a turn or the advisor's count was lost, or the later one failed with "File exists".
 - Output that could not be written, for example `ctxflow expand --exact > copy.log` on a full disk, counted as success. The command fails now. A closed pipe, as with `| head`, is still fine.
+- A damaged session.json was silently replaced at the next save. It is moved to `.ctxflow/sessions` first, and the command says so.
 
 ## [0.5.0] - 2026-12-24
 

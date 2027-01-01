@@ -149,7 +149,18 @@ impl Project {
         if fs_meta_is_link(&self.session_path()) {
             return Session::new("");
         }
-        fs::read_to_string(self.session_path()).ok().and_then(|t| parse(&t)).map_or_else(|| Session::new(""), |v| Session::from_v(&v))
+        let Ok(saved) = fs::read(self.session_path()) else { return Session::new("") };
+        if let Some(v) = std::str::from_utf8(&saved).ok().and_then(parse).filter(|v| matches!(v, V::Obj(_))) {
+            return Session::from_v(&v);
+        }
+        // The next save replaces this file, so what is left of it goes where archived sessions are.
+        let kept = format!(".ctxflow/sessions/{}-damaged-{}.json", stamp("-"), hex(&random_bytes::<2>()));
+        let moved = self.inside(&kept).and_then(|to| fs::create_dir_all(self.dir.join("sessions")).and_then(|()| fs::rename(self.session_path(), to)).map_err(|e| e.to_string()));
+        log(&match moved {
+            Ok(()) => format!("session.json is damaged; it was moved to {kept} and a new session starts"),
+            Err(e) => format!("session.json is damaged and could not be moved aside ({e}); a new session starts"),
+        });
+        Session::new("")
     }
 
     pub fn save_session(&self, s: &Session) -> R<()> {

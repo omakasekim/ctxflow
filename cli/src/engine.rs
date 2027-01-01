@@ -310,7 +310,7 @@ impl Engine {
         if cur.is_empty() {
             cur = "# PROGRESS\n".to_string();
         }
-        let prompt = format!("PROGRESS UPDATE TASK\nRewrite PROGRESS.md by merging the deltas below. Keep the same headings, move finished items to Done, keep it short (< 60 lines). Output only the full markdown file.\n\n=== CURRENT PROGRESS.md ===\n{cur}\n\n=== DELTAS ===\n{}{}", s.pending_progress.join("\n"), if extra.is_empty() { String::new() } else { format!("\n{extra}") });
+        let prompt = format!("PROGRESS UPDATE TASK\nRewrite PROGRESS.md by merging the deltas below. Keep the same headings, move finished items to Done, keep it short (< 60 lines). Output only the full markdown file.\n\n=== CURRENT PROGRESS.md ===\n{cur}\n\n=== DELTAS ===\n{}{}", quote_headings(&s.pending_progress.join("\n")), if extra.is_empty() { String::new() } else { format!("\n{extra}") });
         let first_line = SUMMARY_SYSTEM.lines().next().unwrap_or("");
         let text = strip_fence(&self.route("summary", first_line, &prompt, "progress", None, None)?.text);
         if text.trim().is_empty() {
@@ -328,10 +328,10 @@ impl Engine {
         let convo = convo_text(&s.turns);
         let prompt = format!(
             "HANDOFF TASK\nWrite a handoff note (at most {n} bullet lines) so a brand-new session with zero memory can continue the work. Include: goal, what's done, current blocker, exact next step, files involved.\n\n=== SPEC.md ===\n{}\n\n=== PROGRESS.md ===\n{}\n\n=== ROLLING SUMMARY ===\n{}\n\n=== PENDING DELTAS ===\n{}\n\n=== RECENT TURNS ===\n{}\n\n{}",
-            self.p.read_doc("SPEC.md"),
-            self.p.read_doc("PROGRESS.md"),
-            if s.summary.is_empty() { "(none)" } else { &s.summary },
-            s.pending_progress.join("\n"),
+            quote_headings(&self.p.read_doc("SPEC.md")),
+            quote_headings(&self.p.read_doc("PROGRESS.md")),
+            if s.summary.is_empty() { "(none)".to_string() } else { quote_headings(&s.summary) },
+            quote_headings(&s.pending_progress.join("\n")),
             if convo.is_empty() { "(none)" } else { &convo },
             if note.is_empty() { String::new() } else { format!("=== USER NOTE ===\n{note}\n") },
         );
