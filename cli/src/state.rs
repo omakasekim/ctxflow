@@ -155,10 +155,13 @@ impl Project {
     pub fn save_session(&self, s: &Session) -> R<()> {
         self.inside(CONFIG_DIR)?;
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        // Our own temporary name: anything already there, a planted link included, is replaced.
-        let tmp = self.dir.join("session.tmp");
-        write_new(&tmp, s.to_v().dump().as_bytes())?;
-        fs::rename(&tmp, self.session_path()).map_err(|e| e.to_string())
+        self.inside(".ctxflow/sessions")?;
+        fs::create_dir_all(self.dir.join("sessions")).map_err(|e| e.to_string())?;
+        // A name of its own, in a folder git ignores: two commands may save at the same time.
+        let tmp = self.dir.join("sessions").join(format!("{}.tmp", hex(&random_bytes::<8>())));
+        write_new(&tmp, s.to_v().dump().as_bytes()).and_then(|()| fs::rename(&tmp, self.session_path()).map_err(|e| e.to_string())).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
     }
 
     pub fn archive_session(&self, s: &Session) -> R<PathBuf> {

@@ -204,7 +204,7 @@ impl Engine {
 
     // ── main operations ──────────────────────────────────────────────────────────
     pub fn ask(&self, message: &str, o: &AskOptions) -> R<Answer> {
-        let mut s = self.p.load_session();
+        let s = self.p.load_session();
         let prompt = self.build_prompt(&s, message, o.files, o.force, o.refs)?;
         let prompt_tokens = estimate(&prompt);
         let task = o.task.unwrap_or_else(|| self.classify(message, prompt_tokens));
@@ -213,6 +213,8 @@ impl Engine {
             log("the reply was cut off at the model's output limit; the end is missing");
         }
         if o.remember {
+            // The call took a while, and a hook or another terminal may have saved something since.
+            let mut s = self.p.load_session();
             // The answer is paid for. Show it even if it cannot be saved.
             if let Err(e) = self.remember(&mut s, message, o.files, &reply) {
                 log(&format!("this turn was not saved: {e}"));

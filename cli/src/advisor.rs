@@ -101,10 +101,13 @@ pub fn advise(eng: &Engine, trigger: &str, question: &str, error: &str) -> R<Adv
     let mut res = eng.route("advisor", &system, &brief, &kind, None, Some(300))?;
     let mut tokens = res.total_tokens;
     // Saved after each call, so a follow-up that fails does not hide what the first one cost.
+    // Only the advisor's part is written: an `ask` may have saved its turn during the call.
     let spend = |s: &mut Session, used: u64| {
         s.advisor.set("tokens", V::Num(s.advisor.get("tokens").n(0.0) + used as f64));
-        s.spent_tokens = s.spent_tokens.saturating_add(used);
-        eng.p.save_session(s)
+        let mut saved = eng.p.load_session();
+        saved.advisor = s.advisor.clone();
+        saved.spent_tokens = saved.spent_tokens.saturating_add(used);
+        eng.p.save_session(&saved)
     };
     spend(&mut s, tokens)?;
     let mut restored = Vec::new();

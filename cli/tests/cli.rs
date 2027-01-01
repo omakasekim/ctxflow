@@ -1422,6 +1422,44 @@ fn an_empty_fenced_rewrite_does_not_erase_progress() {
 }
 
 #[test]
+fn a_command_that_runs_at_the_same_time_loses_nothing() {
+    let m = mock(|r| {
+        if r.model() == "slow" || r.model() == "adv" {
+            std::thread::sleep(Duration::from_millis(900));
+        }
+        chat("fine")
+    });
+    let p = one_model(&m, "");
+    let wait_for = |model: &str| {
+        let start = Instant::now();
+        while !m.requests().iter().any(|r| r.model() == model) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no call to {model}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let quiet = |args: &[&str]| p.cmd(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut slow = quiet(&["ask", "-m", "m:slow", "first"]);
+    wait_for("slow");
+    assert!(p.run(&["ask", "second"]).ok);
+    assert!(slow.wait().unwrap().success());
+    let mut advise = quiet(&["advise", "manual", "q"]);
+    wait_for("adv");
+    assert!(p.run(&["ask", "third"]).ok);
+    assert!(advise.wait().unwrap().success());
+    let s = p.session();
+    let turns: Vec<&str> = s.get("turns").arr().iter().map(|t| t.get("user").s()).collect();
+    assert_eq!(turns, ["second", "first", "third"]);
+    assert_eq!(s.get("advisor").get("calls").n(0.0), 1.0);
+
+    let runs: Vec<Child> = (0..16).map(|_| p.cmd(&["new", "--blank"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).collect();
+    for run in runs {
+        let o = run.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert!(std::fs::read_dir(p.root.join(".ctxflow/sessions")).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+}
+
+#[test]
 fn a_failed_summary_does_not_lose_a_paid_answer() {
     let m = mock(|r| if r.model() == "sum" { (500, "{}".to_string()) } else { chat("the answer") });
     let p = one_model(&m, "[context]\nkeep_turns = 1\nfold_when_turns = 2");
