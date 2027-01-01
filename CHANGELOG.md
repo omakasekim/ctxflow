@@ -9,6 +9,7 @@ Security
 Fixed
 
 - A model written as `Gemini:x` or `ollama: x` ran as `gemini:x` or `ollama:x` but was counted under its own name: its limits in `[budget.models]` did not apply, and a local model used up the daily cloud limit. Every spelling now counts as the same model, in the ledger written so far too.
+- `ctxflow progress` and `handoff` cut off the closing fence of a code block at the end of PROGRESS.md, and replaced the file with nothing if the model sent back an empty fenced block.
 
 ## [0.5.0] - 2026-12-24
 

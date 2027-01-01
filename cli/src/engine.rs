@@ -56,10 +56,19 @@ fn split_delta(text: &str) -> (String, Option<String>) {
     (text.to_string(), None)
 }
 
+/// Takes off a fence around the whole document. A code block inside it, at either end, stays.
 fn strip_fence(text: &str) -> String {
     let t = text.trim();
-    let t = ["```markdown", "```md", "```"].iter().find_map(|f| t.strip_prefix(f).and_then(|r| r.strip_prefix('\n').or(r.strip_prefix("\r\n")))).unwrap_or(t);
-    t.strip_suffix("```").map_or(t, str::trim_end).to_string()
+    let Some(body) = ["```markdown", "```md", "```"].iter().find_map(|f| t.strip_prefix(f).and_then(|r| r.strip_prefix('\n').or(r.strip_prefix("\r\n")))) else {
+        return t.to_string();
+    };
+    // Blocks inside come in pairs, so an odd fence is the one that closes the opening line.
+    let paired = body.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 0;
+    match body.strip_suffix("```") {
+        Some(inner) if !paired => inner.trim_end().to_string(),
+        _ if paired => body.to_string(),
+        _ => t.to_string(),
+    }
 }
 
 /// A fence longer than any run of backticks in the text, so the text cannot close it.
@@ -302,6 +311,9 @@ impl Engine {
         let prompt = format!("PROGRESS UPDATE TASK\nRewrite PROGRESS.md by merging the deltas below. Keep the same headings, move finished items to Done, keep it short (< 60 lines). Output only the full markdown file.\n\n=== CURRENT PROGRESS.md ===\n{cur}\n\n=== DELTAS ===\n{}{}", s.pending_progress.join("\n"), if extra.is_empty() { String::new() } else { format!("\n{extra}") });
         let first_line = SUMMARY_SYSTEM.lines().next().unwrap_or("");
         let text = strip_fence(&self.route("summary", first_line, &prompt, "progress", None, None)?.text);
+        if text.trim().is_empty() {
+            return Err("the rewritten PROGRESS.md came back empty, so the file was left as it is".to_string());
+        }
         self.p.write_doc("PROGRESS.md", &text)?;
         s.pending_progress.clear();
         Ok(Some(text))
@@ -375,5 +387,14 @@ mod tests {
         assert_eq!(strip_fence("```markdown\n# A\n```"), "# A");
         assert_eq!(strip_fence("```\n# A\n```\n"), "# A");
         assert_eq!(strip_fence("# A"), "# A");
+        assert_eq!(strip_fence("```md\n# A\n```sh\nx\n```\n```"), "# A\n```sh\nx\n```");
+        assert_eq!(strip_fence("```md\n# A\n"), "# A", "never closed");
+    }
+
+    #[test]
+    fn a_code_block_in_a_rewritten_doc_keeps_its_fences() {
+        for doc in ["# A\n\n```sh\nmake\n```", "```\nmake\n```\n\ntext", "# A\n```\nx\n```\n```\ny\n```"] {
+            assert_eq!(strip_fence(doc), doc);
+        }
     }
 }

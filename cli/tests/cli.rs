@@ -1410,6 +1410,18 @@ fn a_cut_off_rewrite_does_not_replace_progress() {
 }
 
 #[test]
+fn an_empty_fenced_rewrite_does_not_erase_progress() {
+    let m = mock(|r| if r.prompt().contains("PROGRESS UPDATE TASK") { chat("```markdown\n```") } else { chat("done.\n\n## PROGRESS DELTA\n- login") });
+    let p = one_model(&m, "");
+    assert!(p.run(&["ask", "go"]).ok);
+    let before = p.doc("PROGRESS.md");
+    let r = p.run(&["progress"]);
+    assert!(!r.ok && r.err.contains("empty"), "{}", r.err);
+    assert_eq!(p.doc("PROGRESS.md"), before);
+    assert_eq!(p.session().get("pending_progress").arr().len(), 1, "the delta waits for the next try");
+}
+
+#[test]
 fn a_failed_summary_does_not_lose_a_paid_answer() {
     let m = mock(|r| if r.model() == "sum" { (500, "{}".to_string()) } else { chat("the answer") });
     let p = one_model(&m, "[context]\nkeep_turns = 1\nfold_when_turns = 2");
